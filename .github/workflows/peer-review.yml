@@ -1,0 +1,58 @@
+name: Peer Review
+
+on:
+  workflow_call:
+    inputs:
+      review_model:
+        description: 'Required. Model reference like opencode-go/subq-savant-1.5. Pass vars.PEER_REVIEW_MODEL explicitly. There is no default.'
+        required: false
+        type: string
+        default: ''
+      implementer_model:
+        description: 'Optional. Declared implementer model. The reviewer rejects confirmed equality.'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      OPENCODE_GO_API_KEY:
+        required: false
+      OPENROUTER_API_KEY:
+        required: false
+      OPENAI_API_KEY:
+        required: false
+
+# The caller must grant at least these permissions. A called workflow cannot elevate them.
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+  issues: read
+
+concurrency:
+  group: peer-review-${{ github.repository }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    # Caller job names are stable API. Do not rename without a documented migration.
+    name: reviewer
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      REVIEW_MODEL: ${{ inputs.review_model }}
+      IMPLEMENTER_MODEL: ${{ inputs.implementer_model }}
+      OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+    steps:
+      - name: Check out trusted reviewer implementation
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: reviewer-tool
+          persist-credentials: false
+      - name: Run peer review
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node reviewer-tool/reviewer/review.mjs
