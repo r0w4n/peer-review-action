@@ -98,16 +98,16 @@ Check conclusions:
 - `success`: only after a completed, schema-valid review of the exact current head, base and
   merge-base, with every eligible file covered and no blocking findings and no unresolved
   reviewer blocking threads.
-- `failure`: blocking findings, incomplete review (missing/truncated diff, unaccounted file,
-  invalid/empty/truncated model output, over input limit, unavailable linked issue/AGENTS.md),
-  infrastructure/provider failure, configuration error, fork PRs (manual review required),
-  superseded same-head runs, or inability to resolve verified-fixed threads.
-- `neutral`: only a superseded run whose head SHA moved during review. That check belongs to
-  the old head, so it cannot satisfy the new head's gate. Nothing is published.
+- `failure`: draft or closed PRs, blocking findings, incomplete review (missing/truncated
+  diff, unaccounted file, invalid/empty/truncated model output, over input limit,
+  unavailable linked issue/AGENTS.md), infrastructure/provider failure, configuration
+  error, fork PRs (manual review required), superseded runs, or inability to resolve
+  verified-fixed threads.
 
 `success`/`skipped`/`neutral` satisfy required checks, so configuration errors, missing
-secrets, incomplete reviews, provider errors, fork PRs and same-head superseded runs always
-produce `failure`.
+secrets, incomplete reviews, provider errors, fork PRs and superseded runs always
+produce `failure`. The reusable workflow job is also a status check, so every invoked
+unreviewed run exits nonzero; a missing dedicated check cannot mask a successful job.
 The check output text is line-oriented metadata (`category`, `infrastructure`, `review_url`,
 `model`, `provider`, `attempts`, `retries`, `duration_ms`, `usage`, `estimated_cost_usd`,
 `implementer`, `auto_merge`, ...) so central can distinguish code findings from infrastructure
@@ -131,14 +131,14 @@ failures such as a provider 429 and never spend implementation effort on them.
 ## Gate and review behavior
 
 - Triggers: the caller declares `opened`, `ready_for_review`, `synchronize`, `reopened`,
-  `edited`. A PR opened ready is reviewed. Drafts are not reviewed and publish nothing.
-- `edited` with no base-branch retarget is a metadata-only edit: no review or check is
-  touched, so a valid assessment is not invalidated and a failed gate is not replaced.
-  A base retarget re-reviews against the new base.
+  `edited`, without a job-level draft skip. A PR opened ready is reviewed. Drafts are
+  not reviewed and emit a failing check and job; marking ready triggers a fresh run.
+- `edited` with no base-branch retarget reuses a completed review for the same identity
+  (or reviews an unreviewed head). A base retarget re-reviews against the new base.
 - Review identity: repository, PR number, head SHA, target branch, effective merge-base SHA.
   Identical completed reviews are reused with zero inference. Before publishing or resolving
   threads, the PR is re-read and the merge-base is re-computed. If the head SHA moved, nothing
-  is published and the old head's check is neutral. If the same head is no longer ready for
+  is published and the old head's check fails. If the same head is no longer ready for
   its new base or merge-base, nothing is published and the check fails closed so it cannot
   satisfy the current gate. A reused clean review still fails if reviewer-owned blocking
   threads remain unresolved.

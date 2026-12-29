@@ -21,11 +21,9 @@ export function forkManualExceptionOutcome() {
   };
 }
 
-// Neutral is safe only when the head SHA moved: the check run belongs to the old head and
-// cannot satisfy the new head's gate. For the same head, neutral would satisfy the current
-// gate without a review, so it must fail closed.
-export function supersededConclusion({ headMoved }) {
-  return headMoved ? 'neutral' : 'failure';
+// The workflow job also reports a check, so every superseded, unreviewed run fails.
+export function supersededConclusion() {
+  return 'failure';
 }
 
 export function evaluateAutoMergePreconditions(pr) {

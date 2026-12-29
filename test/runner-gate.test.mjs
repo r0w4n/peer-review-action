@@ -1,0 +1,212 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import http from 'node:http';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const headSha = 'a'.repeat(40);
+const baseSha = 'b'.repeat(40);
+
+function pull(overrides = {}) {
+  return {
+    number: 10,
+    state: 'open',
+    draft: false,
+    head: { sha: headSha, repo: { full_name: 'owner/repo' } },
+    base: { sha: baseSha, ref: 'main', repo: { full_name: 'owner/repo' } },
+    user: { login: 'author' },
+    node_id: 'PR_10',
+    ...overrides,
+  };
+}
+
+async function runCase({
+  eventPr = pull(),
+  fetchedPr = eventPr,
+  action = 'opened',
+  changes,
+  env = {},
+  moveHead = false,
+  prFetchFails = false,
+  reviewable = false,
+  existingReview = false,
+}) {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'peer-review-gate-'));
+  const eventPath = path.join(temp, 'event.json');
+  fs.writeFileSync(eventPath, JSON.stringify({ action, changes, pull_request: eventPr }));
+  const checks = [];
+  const reviews = [];
+  const providerCalls = [];
+  let pullReads = 0;
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
+    let response;
+    const url = req.url;
+    if (url === '/repos/owner/repo/pulls/10') {
+      pullReads += 1;
+      if (prFetchFails) {
+        res.writeHead(403);
+        res.end('PR metadata unavailable');
+        return;
+      }
+      response = moveHead && pullReads > 1 ? pull({ head: { ...fetchedPr.head, sha: 'c'.repeat(40) } }) : fetchedPr;
+    } else if (url === '/repos/owner/repo/check-runs' && req.method === 'POST') {
+      checks.push({ ...body, id: checks.length + 1 });
+      response = { id: checks.length };
+    } else if (/\/repos\/owner\/repo\/check-runs\/\d+$/.test(url)) {
+      Object.assign(checks[Number(url.split('/').at(-1)) - 1], body);
+      response = {};
+    } else if (url.startsWith('/repos/owner/repo/compare/')) {
+      response = { merge_base_commit: { sha: baseSha } };
+    } else if (url.startsWith('/repos/owner/repo/pulls/10/files')) {
+      response = reviewable ? [{
+        filename: 'src/a.js',
+        status: 'modified',
+        patch: '@@ -1 +1 @@\n-old\n+new',
+      }] : [];
+    } else if (url.startsWith('/repos/owner/repo/pulls/10/reviews')) {
+      if (req.method === 'POST') {
+        response = { ...body, html_url: 'https://example.test/review/1' };
+        reviews.push(response);
+      } else response = existingReview ? [{
+        commit_id: headSha,
+        state: 'COMMENTED',
+        user: { login: 'github-actions[bot]', type: 'Bot' },
+        body: `<!-- peer-review-action:v1 -->\n<!-- peer-review-base: main -->\n<!-- peer-review-head: ${headSha} -->\n<!-- peer-review-merge-base: ${baseSha} -->\n<!-- peer-review-verdict: clean -->`,
+        html_url: 'https://example.test/review/existing',
+      }] : [];
+    } else if (url === '/chat/completions') {
+      providerCalls.push(body);
+      response = {
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              summary: 'Reviewed the changed file.',
+              findings: [],
+              coverage: [{ file: 'src/a.js', status: 'reviewed' }],
+              outstanding: [],
+            }),
+          },
+          finish_reason: 'stop',
+        }],
+      };
+    } else if (url.startsWith('/repos/owner/repo/contents/AGENTS.md')) {
+      res.writeHead(404);
+      res.end('not found');
+      return;
+    } else if (url === '/graphql') {
+      if (body.query.includes('viewer { login }')) response = { data: { viewer: { login: 'github-actions' } } };
+      else if (body.query.includes('reviewThreads(')) {
+        response = { data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } } };
+      } else response = { data: {} };
+    } else if (url.startsWith('/repos/owner/repo/rules/') || url.includes('/protection/required_status_checks')) {
+      response = [];
+    } else {
+      res.writeHead(404);
+      res.end(`unexpected ${req.method} ${url}`);
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify(response));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const child = spawn(process.execPath, ['reviewer/review.mjs'], {
+      cwd: root,
+      env: {
+        ...process.env,
+        GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`,
+        GITHUB_REPOSITORY: 'owner/repo',
+        GITHUB_EVENT_PATH: eventPath,
+        GITHUB_TOKEN: 'test-token',
+        REVIEW_MODEL: 'openai/test-model',
+        OPENAI_API_KEY: 'test-key',
+        ...(reviewable ? { NODE_OPTIONS: `--import=${path.join(root, 'test/fixtures/mock-provider-fetch.mjs')}` } : {}),
+        ...env,
+      },
+    });
+    let output = '';
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.stderr.on('data', (chunk) => { output += chunk; });
+    const code = await new Promise((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', resolve);
+    });
+    return { code, checks, reviews, providerCalls, pullReads, output };
+  } finally {
+    server.close();
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+function assertGateClosed(result, expectedChecks) {
+  assert.equal(result.code, 1, result.output);
+  assert.equal(result.checks.length, expectedChecks, result.output);
+  for (const check of result.checks) {
+    assert.equal(check.conclusion, 'failure', result.output);
+  }
+  assert.equal(result.reviews.length, 0);
+}
+
+test('draft fails both dedicated check and workflow job; ready_for_review of same head publishes a review', async () => {
+  const draft = await runCase({ eventPr: pull({ draft: true }) });
+  assertGateClosed(draft, 1);
+  assert.match(draft.checks[0].output.title, /draft/i);
+
+  const ready = await runCase({ eventPr: pull(), action: 'ready_for_review', reviewable: true });
+  assert.equal(ready.code, 0, ready.output);
+  assert.equal(ready.checks[0].conclusion, 'success');
+  assert.equal(ready.reviews.length, 1);
+  assert.equal(ready.providerCalls.length, 1);
+  assert.equal(ready.reviews[0].commit_id, headSha);
+});
+
+test('metadata-only edit reviews an unreviewed head rather than succeeding without a review', async () => {
+  const result = await runCase({ action: 'edited' });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.equal(result.reviews.length, 1);
+});
+
+test('metadata-only edit reuses a completed review without a second model call or review', async () => {
+  const result = await runCase({ action: 'edited', reviewable: true, existingReview: true });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.match(result.checks[0].output.title, /reused/i);
+  assert.equal(result.providerCalls.length, 0);
+  assert.equal(result.reviews.length, 0);
+});
+
+test('unreviewed early exits cannot satisfy the gate', async (t) => {
+  const cases = {
+    closed: { options: { eventPr: pull({ state: 'closed' }) }, checks: 1 },
+    fork: { options: { eventPr: pull({ head: { sha: headSha, repo: { full_name: 'other/repo' } } }) }, checks: 1 },
+    'missing model': { options: { env: { REVIEW_MODEL: '' } }, checks: 1 },
+    'missing provider key': { options: { env: { OPENAI_API_KEY: '' } }, checks: 1 },
+    'superseded head': { options: { moveHead: true }, checks: 1 },
+    'missing GitHub token': { options: { env: { GITHUB_TOKEN: '' } }, checks: 0 },
+    'missing repository context': { options: { env: { GITHUB_REPOSITORY: '' } }, checks: 0 },
+    'missing event file': { options: { env: { GITHUB_EVENT_PATH: '' } }, checks: 0 },
+    'unsupported event': { options: { eventPr: null }, checks: 0 },
+    'missing head SHA': { options: { eventPr: pull({ head: {} }) }, checks: 0 },
+  };
+  for (const [name, { options, checks }] of Object.entries(cases)) {
+    await t.test(name, async () => {
+      const result = await runCase(options);
+      assertGateClosed(result, checks);
+    });
+  }
+});
+
+test('PR metadata fetch failure takes precedence over stale draft event data', async () => {
+  const result = await runCase({ eventPr: pull({ draft: true }), prFetchFails: true });
+  assertGateClosed(result, 1);
+  assert.match(result.checks[0].output.title, /could not read PR metadata/i);
+  assert.match(result.checks[0].output.text, /category: infrastructure/);
+});
