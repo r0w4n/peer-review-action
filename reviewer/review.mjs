@@ -16,9 +16,14 @@ import {
 } from './lib/fingerprint.mjs';
 import {
   classifyFile,
-  firstAddedLine,
   parseNewLineNumbers,
 } from './lib/paths.mjs';
+import {
+  evaluateAutoMergePreconditions,
+  evaluateRequiredProtection,
+  forkManualExceptionOutcome,
+  supersededConclusion,
+} from './lib/policy.mjs';
 import {
   REVIEW_MARKER,
   parseReviewMeta,
@@ -29,8 +34,6 @@ import {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const RUBRIC_PATH = path.join(here, 'rubric.md');
-const DAY_MS = 24 * 60 * 60 * 1000;
-const MAX_REVIEWS_PER_DAY = 10;
 const CHECK_NAME = 'peer-review';
 const MAX_FILES = 3000;
 const MAX_LINKED_ISSUES = 10;
@@ -170,14 +173,8 @@ async function verifyRequiredProtection(gh, owner, repo, branch) {
 }
 
 async function armAutoMerge({ gh, owner, repo, pr }) {
-  if (!pr || pr.draft || pr.state !== 'open') {
-    return { armed: false, status: 'not_armed', reason: 'PR is not open and ready' };
-  }
-  const headRepo = pr.head?.repo?.full_name ?? null;
-  const baseRepo = pr.base?.repo?.full_name ?? null;
-  if (!headRepo || headRepo !== baseRepo) {
-    return { armed: false, status: 'not_armed', reason: 'fork PR: auto-merge is never armed' };
-  }
+  const preconditions = evaluateAutoMergePreconditions(pr);
+  if (!preconditions.ok) return preconditions;
   const branch = pr.base?.ref;
   let verified = false;
   try {
@@ -185,16 +182,8 @@ async function armAutoMerge({ gh, owner, repo, pr }) {
   } catch (error) {
     return { armed: false, status: 'not_armed', reason: `could not verify required protections: ${error.message}` };
   }
-  if (!verified) {
-    return {
-      armed: false,
-      status: 'not_armed',
-      reason: `base branch "${branch}" has no verified required protection for context "${CHECK_NAME}" (unprotected parent or stacked child: wait for retargeting to a protected branch)`,
-    };
-  }
-  if (!pr.node_id) {
-    return { armed: false, status: 'not_armed', reason: 'PR node id is missing; cannot arm auto-merge' };
-  }
+  const protection = evaluateRequiredProtection({ baseBranch: branch, protectionVerified: verified });
+  if (!protection.ok) return protection;
   try {
     await gh.enableAutoMerge(pr.node_id);
     return { armed: true, status: 'armed', reason: 'squash auto-merge armed' };
@@ -304,18 +293,9 @@ async function run() {
   const baseRepo = pr.base?.repo?.full_name ?? null;
   const isFork = !headRepo || headRepo !== baseRepo;
   if (isFork) {
-    log('Fork PR: review skipped for fork safety; manual owner approval required.');
-    return finish({
-      conclusion: 'neutral',
-      title: 'Peer review skipped: fork PR (manual owner approval required)',
-      summary:
-        'This PR comes from a fork. Secrets are unavailable to it, so the review is skipped for fork safety. ' +
-        'Auto-merge is never armed for fork PRs. An owner must review and approve manually. ' +
-        'This neutral check is a manual exception, not a passed review.',
-      category: 'fork',
-      infrastructure: false,
-      extra: { fork: true, head_repo: headRepo, base_repo: baseRepo },
-    });
+    log('Fork PR: manual review required; check fails closed and auto-merge is not armed.');
+    const outcome = forkManualExceptionOutcome();
+    return finish({ ...outcome, extra: { ...outcome.extra, head_repo: headRepo, base_repo: baseRepo } });
   }
 
   // Configuration validation: explicit model, explicit provider secret, no fallback.
@@ -445,37 +425,6 @@ async function run() {
     });
   }
 
-  // Per-PR daily budget: at most 10 reviews per PR per UTC day.
-  const now = new Date();
-  const dayStart = new Date(now);
-  dayStart.setUTCHours(0, 0, 0, 0);
-  const resetAt = new Date(dayStart.getTime() + DAY_MS).toISOString();
-  const reviewsToday = reviews.filter(
-    (review) =>
-      isReviewerOwnedReview(review, viewerLogin) &&
-      review.submitted_at &&
-      new Date(review.submitted_at) >= dayStart,
-  ).length;
-  if (reviewsToday >= MAX_REVIEWS_PER_DAY) {
-    const message =
-      `Per-PR review budget exhausted: ${MAX_REVIEWS_PER_DAY} reviews per PR per day is the cap ` +
-      `(${reviewsToday} already published by this action since ${dayStart.toISOString()}). ` +
-      `Reset path: the counter resets at ${resetAt} (00:00 UTC). No silent skip; zero model calls made.`;
-    return finish({
-      conclusion: 'failure',
-      title: `Peer review budget exhausted (${MAX_REVIEWS_PER_DAY} reviews per PR per day)`,
-      summary: message,
-      category: 'budget',
-      infrastructure: false,
-      extra: {
-        cap: MAX_REVIEWS_PER_DAY,
-        reviews_today: reviewsToday,
-        reset_at_utc: resetAt,
-        root_cause: message,
-      },
-    });
-  }
-
   // Changed files and policy classification.
   const rawFiles = await gh.listPullFiles(owner, repo, number);
   if (rawFiles.length >= MAX_FILES) {
@@ -508,8 +457,7 @@ async function run() {
 
   const eligibleFiles = classified.filter((file) => !file.excluded);
   const excludedFiles = classified.filter((file) => file.excluded);
-  const protectedFiles = classified.filter((file) => file.protected);
-  const protectedPaths = protectedFiles.map((file) => file.path);
+  const protectedPaths = classified.filter((file) => file.protected).map((file) => file.path);
   const renameMap = new Map(
     classified.filter((file) => file.previousPath).map((file) => [file.previousPath, file.path]),
   );
@@ -526,6 +474,7 @@ async function run() {
   let modelCall = { attempts: 0, retries: 0, durationMs: 0, usage: null, estimatedCostUsd: null };
   let inputChars = 0;
   const warnings = [];
+  const reviewedLinkedIssues = [];
 
   if (noReviewable) {
     parsedResponse = {
@@ -562,6 +511,7 @@ async function run() {
           state: issue.state ?? 'unknown',
           body: issue.body ?? '',
         });
+        reviewedLinkedIssues.push({ number: ref.number, title: issue.title ?? '' });
       } catch (error) {
         if (!ref.explicit && error.status === 404) {
           warnings.push(`Ignored loose reference #${ref.number}: it is not an issue or pull request in this repository.`);
@@ -718,26 +668,6 @@ async function run() {
     else advisoryFindings.push(enriched);
   }
 
-  // Protected paths: gate stays red with an "owner approval required" thread; never approve.
-  if (protectedFiles.length > 0) {
-    const first = protectedFiles[0];
-    const line = firstAddedLine(first.patch);
-    const title = 'Owner approval required for protected paths';
-    const body =
-      `This PR changes protected paths: ${protectedPaths.map((item) => `\`${item}\``).join(', ')}. ` +
-      'The reviewer never approves protected paths and never dismisses owner reviews. ' +
-      'An owner must approve through GitHub rulesets/CODEOWNERS. Until then this gate stays red.';
-    blockingFindings.push({
-      severity: 'blocking',
-      file: first.path,
-      line,
-      title,
-      body,
-      fingerprint: fingerprintFinding(first.path, title),
-      anchorable: Boolean(first.patch && line && parseNewLineNumbers(first.patch).has(line)),
-    });
-  }
-
   // Reconcile outstanding threads: classify, reuse threads for equivalent findings, resolve only fixed.
   const statusByFingerprint = new Map(
     parsedResponse.value.outstanding.map((entry) => [entry.fingerprint, entry.status]),
@@ -811,7 +741,7 @@ async function run() {
     // When the head SHA moved, this check run belongs to the old head and cannot satisfy the
     // new head's gate, so neutral is safe. When the same head is now unreviewed for its new
     // base/merge-base state, neutral would satisfy the current gate without a review, so fail closed.
-    const conclusion = headMoved ? 'neutral' : 'failure';
+    const conclusion = supersededConclusion({ headMoved });
     log(`PR changed during review (head, base, merge-base, draft or open state). Publishing nothing; check is ${conclusion}.`);
     return finish({
       conclusion,
@@ -884,6 +814,7 @@ async function run() {
     retainedThreads,
     resolvedThreads,
     protectedPaths,
+    linkedIssues: reviewedLinkedIssues,
     meta,
     warnings,
     noReviewable,
@@ -993,6 +924,7 @@ async function run() {
     merge_base_sha: mergeBaseSha,
     review_url: reviewUrl,
     protected_paths: protectedPaths,
+    linked_issues: reviewedLinkedIssues,
     excluded_files: excludedFiles.map((file) => file.path),
     advisory_count: advisoryFindings.length,
     blocking_count: blockingFindings.length,
@@ -1031,9 +963,7 @@ async function run() {
     });
   }
 
-  const blockingTitle = protectedPaths.length > 0 && blockingFindings.every((f) => f.title.startsWith('Owner approval required'))
-    ? 'Peer review failed: owner approval required for protected paths'
-    : `Peer review failed: ${blockingFindings.length} blocking finding(s)`;
+  const blockingTitle = `Peer review failed: ${blockingFindings.length} blocking finding(s)`;
   return finish({
     conclusion: 'failure',
     title: blockingTitle,
@@ -1041,7 +971,7 @@ async function run() {
       `Review of ${headSha.slice(0, 12)} on base "${baseBranch}" with \`${config.model.raw}\` has blocking findings. ` +
       `${retainedThreads.length} outstanding blocking thread(s) remain unresolved. ` +
       'Fix the blocking findings and push a new head, or resolve the native threads.',
-    category: protectedPaths.length > 0 ? 'protected' : 'blocking',
+    category: 'blocking',
     infrastructure: false,
     extra: finalExtra,
   });

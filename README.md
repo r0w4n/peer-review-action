@@ -94,19 +94,19 @@ context. Renaming it requires a documented migration.
 
 Check conclusions:
 
-- `success`: only after a completed, schema-valid review of the exact current head and base,
-  with every eligible file covered and no blocking findings, no unresolved reviewer blocking
-  threads, and no protected path.
-- `failure`: blocking findings, protected paths, incomplete review (missing/truncated diff,
-  unaccounted file, invalid/empty/truncated model output, over input limit, unavailable linked
-  issue/AGENTS.md), infrastructure/provider failure, configuration error, budget exhaustion,
-  or inability to resolve verified-fixed threads.
-- `neutral`: only explicit manual exceptions where publication is not allowed:
-  - fork PRs (review skipped for fork safety; owner must review manually; auto-merge never armed)
-  - superseded runs (PR head/base/ready state changed during review; nothing published)
+- `success`: only after a completed, schema-valid review of the exact current head, base and
+  merge-base, with every eligible file covered and no blocking findings and no unresolved
+  reviewer blocking threads.
+- `failure`: blocking findings, incomplete review (missing/truncated diff, unaccounted file,
+  invalid/empty/truncated model output, over input limit, unavailable linked issue/AGENTS.md),
+  infrastructure/provider failure, configuration error, fork PRs (manual review required),
+  superseded same-head runs, or inability to resolve verified-fixed threads.
+- `neutral`: only a superseded run whose head SHA moved during review. That check belongs to
+  the old head, so it cannot satisfy the new head's gate. Nothing is published.
 
 `success`/`skipped`/`neutral` satisfy required checks, so configuration errors, missing
-secrets, incomplete reviews, provider errors and protected paths always produce `failure`.
+secrets, incomplete reviews, provider errors, fork PRs and same-head superseded runs always
+produce `failure`.
 The check output text is line-oriented metadata (`category`, `infrastructure`, `review_url`,
 `model`, `provider`, `attempts`, `retries`, `duration_ms`, `usage`, `estimated_cost_usd`,
 `implementer`, `auto_merge`, ...) so central can distinguish code findings from infrastructure
@@ -119,10 +119,11 @@ failures such as a provider 429 and never spend implementation effort on them.
   `rules/branches/{branch}` rules endpoint or classic required-status-checks endpoint.
 - Require owner review via rulesets / CODEOWNERS. The reviewer never grants owner approval.
 - Protected paths are `.github/**`, `rulesets/**` and `*.ruleset.json|yaml` (including the
-  caller workflow under `.github/workflows/**`). Their changes are reviewed normally, but:
-  - the bot never APPROVEs a protected-path PR
-  - the gate stays red with an "owner approval required" blocking thread
-  - an owner approval via GitHub-native rulesets/CODEOWNERS is required
+  caller workflow under `.github/workflows/**`). Their changes are reviewed normally:
+  - a clean review may satisfy the `peer-review` check, but the bot never APPROVEs a
+    protected-path PR
+  - owner approval is enforced independently by GitHub-native rulesets/CODEOWNERS; the
+    reviewer neither grants nor tracks that exemption
   - owner-authored protected-path PRs use the documented owner ruleset bypass; using the
     bypass is not a defect (MVP decision 2026-12-29; revisit if it becomes routine).
 
@@ -156,8 +157,6 @@ failures such as a provider 429 and never spend implementation effort on them.
   thread unresolved and keep the gate failed. Human-authored threads are never resolved.
 - Severity bar (versioned in `reviewer/rubric.md`): blocking = correctness, security, data
   loss, broken acceptance criteria. Everything else is advisory.
-- Per-PR budget: at most 10 reviews per PR per UTC day. Exhaustion fails the check, names the
-  cap, and names the reset time (next 00:00 UTC). No silent skip.
 
 ## Context, coverage and limits
 
@@ -166,7 +165,7 @@ failures such as a provider 429 and never spend implementation effort on them.
   mention such as a colour value is skipped with a warning), API diff, consumer `AGENTS.md`
   fetched from the trusted base revision, and outstanding blocking threads. PR-controlled text
   is wrapped as untrusted data and never executed. PR code is never checked out, installed or
-  run.
+  run. The review verdict states which linked issues were reviewed, or that none were linked.
 - Every eligible changed file must be covered by the model. Missing coverage is an
   incomplete-review failure, not a disclosed-but-clean verdict.
 - Generated paths (`dist/**`, `build/**`, `out/**`, `coverage/**`, `vendor/**`,
@@ -186,7 +185,8 @@ failures such as a provider 429 and never spend implementation effort on them.
   tokens, explicit input limit 200,000 characters. Zero model tools. Oversized input fails
   closed; it is never silently truncated to a clean verdict. Usage, model verbatim, provider,
   duration, retries and estimated cost (or "unknown" when no price table entry exists) are
-  recorded in the check output and review body.
+  recorded in the check output and review body. There is no daily per-PR review counter in
+  v1; provider-side spend limits are the backstop.
 - An empty or truncated provider response fails closed as an incomplete review. A rate-limited
   provider is bounded-retried and then reported as an infrastructure failure.
 
@@ -196,8 +196,9 @@ The workflow arms **squash** auto-merge itself through the GraphQL API, idempote
 ready non-fork PRs whose target branch has verified required protection for `peer-review`.
 Arming never counts as approval; blocking findings still hold the required check. The workflow
 never direct-merges, never bypasses checks, never replaces an existing merge method and never
-arms fork PRs. Inability to arm (unprotected parent branch, stacked child waiting for
-retargeting to a protected branch, missing protection read access, API error) is reported
+arms fork PRs. If auto-merge is already armed with another merge method, it is left unchanged
+and reported as not armed. Inability to arm (unprotected parent branch, stacked child waiting
+for retargeting to a protected branch, missing protection read access, API error) is reported
 separately from the verdict in the check output.
 
 Stacked child PRs target an unprotected parent branch: protection verification fails, so
@@ -208,12 +209,12 @@ fresh PR re-read.
 ## Fork and protected-path exceptions
 
 - **Fork PRs**: explicit trusted manual exception in v1. The workflow uses API data only,
-  never checks out or executes PR code, never arms auto-merge, and publishes a neutral check
-  stating the review was skipped for fork safety. It is never a silent pass and never a red
-  check for an external contributor. An owner must approve manually.
-- **Protected paths**: reviewed normally, but a clean review never APPROVEs them and the gate
-  stays red with an "owner approval required" thread until an owner approves via
-  GitHub-native rulesets/CODEOWNERS (or documented owner bypass).
+  never checks out or executes PR code and never arms auto-merge. The check fails closed with
+  a legible "manual review required" message, because `neutral` and `skipped` would satisfy
+  a required check. An owner must review and approve manually.
+- **Protected paths**: reviewed normally. A clean review may satisfy the `peer-review` check
+  but never APPROVEs. Owner approval is left to GitHub-native rulesets/CODEOWNERS (or the
+  documented owner bypass); the reviewer does not add a blocking thread or track the exemption.
 
 ## Trust boundary
 
@@ -252,6 +253,11 @@ APPROVE is cosmetic/best-effort.
   identity and permissions via API; configure protections and prove they block an unreviewed
   PR; remove the superseded reviewer and obsolete contexts; reconcile open PRs and legacy
   blocking reviews; verify manual and central-owned delivery independently; document rollback.
+- Automated PR creators/updaters must use an identity demonstrated to trigger downstream
+  review without human approval (`GITHUB_TOKEN`-created or updated PRs may not trigger
+  `opened`/`synchronize`/`reopened` runs or may need approval). The canary must exercise the
+  real central creation, ready-for-review and revision paths with production-equivalent
+  credentials; this is a central integration prerequisite, not reviewer logic.
 - Adding the peer-review caller and removing central's advisory caller happen in the same
   consumer PR. A repository never has two reviewers or zero reviewers. Central's owned-chain
   review remains until central delivery consumes native verdicts.
@@ -262,7 +268,8 @@ APPROVE is cosmetic/best-effort.
 
 `.github/workflows/self-test.yml` runs `node --test test/*.test.mjs` on every push and pull
 request. Unit tests cover configuration validation, provider retries and limits, prompt input
-limits, schema validation, fingerprints and thread matching, path policy and diff line parsing.
+limits, schema validation, fingerprints and thread matching, path policy and diff line parsing,
+fork fail-closed policy, auto-merge preconditions and the removal of the daily review budget.
 
 ## Local checks
 

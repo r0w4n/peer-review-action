@@ -70,6 +70,7 @@ export function renderReviewBody({
   retainedThreads = [],
   resolvedThreads = [],
   protectedPaths = [],
+  linkedIssues = [],
   meta,
   warnings = [],
   noReviewable = false,
@@ -92,10 +93,18 @@ export function renderReviewBody({
     lines.push('');
     lines.push(
       `Protected paths changed: ${protectedPaths.map((item) => `\`${item}\``).join(', ')}. ` +
-        'The reviewer never approves protected paths. Owner approval via GitHub rulesets/CODEOWNERS is required. ' +
-        'This gate stays red until an owner resolves the protected-path exception.',
+        'The reviewer reviews these changes normally but never approves a protected-path PR. ' +
+        'Independent owner approval is enforced by GitHub rulesets/CODEOWNERS; the reviewer neither grants nor tracks that exemption.',
     );
   }
+  lines.push('');
+  lines.push(
+    linkedIssues.length > 0
+      ? `Linked issues reviewed: ${linkedIssues
+          .map((issue) => `#${issue.number}${issue.title ? ` (${String(issue.title).replace(/\r?\n/g, ' ')})` : ''}`)
+          .join(', ')}.`
+      : 'Linked issues reviewed: none (the PR body referenced no linked issue).',
+  );
   lines.push('');
 
   lines.push('### Blocking findings');

@@ -21,7 +21,7 @@ return no blocking finding.
 
 ## Scope and coverage
 
-- Review every changed file listed under `eligible_files`. Do not skip a file.
+- Review every changed file and every hunk listed under `eligible_files`. Do not skip a file or a hunk.
 - You must return one `coverage` entry with `status: "reviewed"` for every eligible file.
 - Files listed under `policy_exclusions` are excluded by path rules. Do not review them.
 - Lockfiles are supply-chain relevant. They are eligible files and must be covered.
