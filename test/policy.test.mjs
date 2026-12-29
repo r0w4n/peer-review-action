@@ -34,8 +34,7 @@ test('reviewer login accepts REST and GraphQL Actions bot logins', () => {
 });
 
 test('superseded runs fail closed even when the head SHA moved', () => {
-  assert.equal(supersededConclusion({ headMoved: true }), 'failure');
-  assert.equal(supersededConclusion({ headMoved: false }), 'failure');
+  assert.equal(supersededConclusion(), 'failure');
 });
 
 test('auto-merge preconditions block forks, non-ready PRs, and existing merge methods', () => {

@@ -248,6 +248,17 @@ async function run() {
     return conclusion === 'failure' ? 1 : 0;
   };
 
+  if (prFetchError) {
+    return finish({
+      conclusion: 'failure',
+      title: 'Peer review failed: could not read PR metadata',
+      summary: `GitHub API error while reading the PR: ${prFetchError.message}`,
+      category: 'infrastructure',
+      infrastructure: true,
+      extra: { root_cause: prFetchError.message },
+    });
+  }
+
   // Every invoked run must fail closed when it cannot review. The caller's reusable
   // workflow job is itself a status check: returning 0 here would satisfy the gate
   // even if we never create the dedicated peer-review check.
@@ -282,17 +293,6 @@ async function run() {
   }
 
   await checks.start();
-
-  if (prFetchError) {
-    return finish({
-      conclusion: 'failure',
-      title: 'Peer review failed: could not read PR metadata',
-      summary: `GitHub API error while reading the PR: ${prFetchError.message}`,
-      category: 'infrastructure',
-      infrastructure: true,
-      extra: { root_cause: prFetchError.message },
-    });
-  }
 
   // Fork PRs: explicit trusted manual exception. API data only, never checkout or execute PR code.
   const headRepo = pr.head?.repo?.full_name ?? null;
@@ -758,7 +758,7 @@ async function run() {
   if (prChanged || mergeBaseChanged) {
     // The workflow job is also a check on the old head; never let an unreviewed
     // run finish successfully, even when its dedicated check belongs to an old SHA.
-    const conclusion = supersededConclusion({ headMoved });
+    const conclusion = supersededConclusion();
     log(`PR changed during review (head, base, merge-base, draft or open state). Publishing nothing; check is ${conclusion}.`);
     return finish({
       conclusion,
