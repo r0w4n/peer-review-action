@@ -22,8 +22,9 @@ on:
         required: false
 
 # The caller must grant at least these permissions. A called workflow cannot elevate them.
+# contents: write is required to arm auto-merge with the workflow token.
 permissions:
-  contents: read
+  contents: write
   pull-requests: write
   checks: write
   issues: read

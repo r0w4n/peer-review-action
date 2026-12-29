@@ -103,4 +103,14 @@ test('classifyFile handles binary, excluded, protected and missing patches', () 
     patch: '@@ -1 +1,2 @@\n a\n+b',
   });
   assert.equal(protectedFile.protected, true);
+
+  const renamedOut = classifyFile({
+    filename: 'ci.yml',
+    previous_filename: '.github/workflows/ci.yml',
+    status: 'renamed',
+    additions: 1,
+    deletions: 1,
+    patch: '@@ -1 +1 @@\n-a\n+b',
+  });
+  assert.equal(renamedOut.protected, true);
 });

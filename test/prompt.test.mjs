@@ -56,7 +56,7 @@ test('linked issue parser ignores code, marks explicit references and keeps loos
   const refs = findLinkedIssueReferences(body, 'owner', 'repo');
   const byNumber = new Map(refs.map((ref) => [ref.number, ref.explicit]));
   assert.equal(byNumber.get(12), true);
-  assert.equal(byNumber.get(34), true);
+  assert.equal(byNumber.has(34), false);
   assert.equal(byNumber.get(56), true);
   assert.equal(byNumber.get(78), false);
   assert.equal(byNumber.has(90), false);

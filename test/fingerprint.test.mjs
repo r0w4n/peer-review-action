@@ -27,7 +27,7 @@ test('extractFingerprint reads the hidden comment marker', () => {
   assert.equal(extractFingerprint(body), fp);
 });
 
-test('rewording matches an existing thread by title similarity', () => {
+test('rewording matches an existing thread at the default threshold', () => {
   const thread = {
     id: 't1',
     path: 'src/a.js',
@@ -37,11 +37,11 @@ test('rewording matches an existing thread by title similarity', () => {
   };
   const finding = {
     file: 'src/a.js',
-    title: 'Admin route lacks authentication',
-    fingerprint: fingerprintFinding('src/a.js', 'Admin route lacks authentication'),
+    title: 'Missing authentication check on admin route',
+    fingerprint: fingerprintFinding('src/a.js', 'Missing authentication check on admin route'),
   };
-  assert.ok(titleSimilarity(finding.title, thread.title) >= 0.2);
-  const matched = findThreadForFinding(finding, [thread], null, 0.2);
+  assert.ok(titleSimilarity(finding.title, thread.title) >= 0.6);
+  const matched = findThreadForFinding(finding, [thread]);
   assert.equal(matched?.id, 't1');
 });
 

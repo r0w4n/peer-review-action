@@ -24,6 +24,18 @@ export function renderInlineComment(finding) {
   return lines.join('\n');
 }
 
+// GitHub review comments must be objects with path, line, side and body.
+export function buildInlineComments(findings) {
+  return (findings ?? [])
+    .filter((finding) => finding.anchorable && !finding.reusedThread)
+    .map((finding) => ({
+      path: finding.file,
+      line: finding.line,
+      side: 'RIGHT',
+      body: renderInlineComment(finding),
+    }));
+}
+
 export function renderCheckText(data) {
   const lines = ['<!-- peer-review-check -->'];
   for (const [key, value] of Object.entries(data ?? {})) {

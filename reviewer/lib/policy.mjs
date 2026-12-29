@@ -1,5 +1,12 @@
 // Pure policy decisions for gate semantics, fork exceptions and auto-merge eligibility.
 
+export function isReviewerLogin(login, viewerLogin) {
+  if (typeof login !== 'string' || login === '') return false;
+  if (viewerLogin && login === viewerLogin) return true;
+  // REST reports the Actions bot as github-actions[bot]; GraphQL omits the [bot] suffix.
+  return login === 'github-actions' || login === 'github-actions[bot]';
+}
+
 export function forkManualExceptionOutcome() {
   return {
     conclusion: 'failure',

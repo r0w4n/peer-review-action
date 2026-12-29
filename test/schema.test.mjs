@@ -82,6 +82,20 @@ test('outstanding fingerprints must be known and classified with valid status', 
   );
 });
 
+test('rejects findings for excluded or nonexistent files', () => {
+  const excluded = validResponse({
+    findings: [{ severity: 'blocking', file: 'dist/bundle.js', line: 1, title: 'T', body: 'B' }],
+  });
+  const excludedParsed = parseModelResponse(excluded, { eligibleFiles: eligible });
+  assert.equal(excludedParsed.ok, false);
+  assert.match(excludedParsed.error, /not an eligible changed file/);
+
+  const nonexistent = validResponse({
+    findings: [{ severity: 'advisory', file: 'src/missing.js', line: 1, title: 'T', body: 'B' }],
+  });
+  assert.equal(parseModelResponse(nonexistent, { eligibleFiles: eligible }).ok, false);
+});
+
 test('rejects invalid line numbers', () => {
   const raw = validResponse({
     findings: [{ severity: 'advisory', file: 'src/a.js', line: 0, title: 'T', body: 'B' }],

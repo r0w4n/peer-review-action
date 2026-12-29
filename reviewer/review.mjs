@@ -22,13 +22,14 @@ import {
   evaluateAutoMergePreconditions,
   evaluateRequiredProtection,
   forkManualExceptionOutcome,
+  isReviewerLogin,
   supersededConclusion,
 } from './lib/policy.mjs';
 import {
   REVIEW_MARKER,
+  buildInlineComments,
   parseReviewMeta,
   renderCheckText,
-  renderInlineComment,
   renderReviewBody,
 } from './lib/render.mjs';
 
@@ -100,12 +101,6 @@ class Checks {
 
 function isBotLogin(login) {
   return typeof login === 'string' && login.endsWith('[bot]');
-}
-
-function isReviewerLogin(login, viewerLogin) {
-  if (typeof login !== 'string' || login === '') return false;
-  if (viewerLogin && login === viewerLogin) return true;
-  return login === 'github-actions[bot]';
 }
 
 function isReviewerOwnedReview(review, viewerLogin) {
@@ -316,6 +311,18 @@ async function run() {
   }
 
   const viewerLogin = await gh.getViewerLogin();
+  if (!viewerLogin) {
+    return finish({
+      conclusion: 'failure',
+      title: 'Peer review failed: could not determine reviewer identity',
+      summary:
+        'GitHub GraphQL viewer login is unavailable. Reviewer-owned reviews and threads cannot be ' +
+        'identified safely, so the check fails closed instead of ignoring outstanding blocking threads.',
+      category: 'infrastructure',
+      infrastructure: true,
+      extra: { root_cause: 'viewer login unavailable', head_sha: headSha, base_branch: baseBranch },
+    });
+  }
   const reviews = await gh.listReviews(owner, repo, number);
 
   // Identity: repository, PR number, head SHA, target branch, effective merge-base SHA.
@@ -819,9 +826,7 @@ async function run() {
     warnings,
     noReviewable,
   });
-  const inlineComments = blockingFindings
-    .filter((finding) => finding.anchorable && !finding.reusedThread)
-    .map(renderInlineComment);
+  const inlineComments = buildInlineComments(blockingFindings);
 
   const canApprove = verdict === 'clean' && protectedPaths.length === 0;
   const shouldAttemptApprove =
@@ -845,6 +850,7 @@ async function run() {
           review.state !== 'PENDING' &&
           isReviewerOwnedReview(review, viewerLogin) &&
           parseReviewMeta(review.body).baseBranch === baseBranch &&
+          parseReviewMeta(review.body).mergeBaseSha === mergeBaseSha &&
           parseReviewMeta(review.body).verdict === verdict,
       );
     } catch {
@@ -970,7 +976,7 @@ async function run() {
     summary:
       `Review of ${headSha.slice(0, 12)} on base "${baseBranch}" with \`${config.model.raw}\` has blocking findings. ` +
       `${retainedThreads.length} outstanding blocking thread(s) remain unresolved. ` +
-      'Fix the blocking findings and push a new head, or resolve the native threads.',
+      'Fix the blocking findings and push a new head. The new revision gets a fresh review; resolving native threads alone does not clear a blocking verdict.',
     category: 'blocking',
     infrastructure: false,
     extra: finalExtra,

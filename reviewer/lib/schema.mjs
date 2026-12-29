@@ -50,6 +50,7 @@ export function parseModelResponse(raw, { eligibleFiles = [], outstandingFingerp
     return { ok: false, error: 'incomplete review: model response has no coverage array' };
   }
 
+  const eligibleSet = new Set(eligibleFiles);
   const findings = [];
   for (let index = 0; index < parsed.findings.length; index += 1) {
     const item = parsed.findings[index];
@@ -72,6 +73,12 @@ export function parseModelResponse(raw, { eligibleFiles = [], outstandingFingerp
     const file = normalizePath(item.file);
     if (!file) {
       return { ok: false, error: `incomplete review: finding ${index} has no file` };
+    }
+    if (!eligibleSet.has(file)) {
+      return {
+        ok: false,
+        error: `incomplete review: finding ${index} references file "${file}" that is not an eligible changed file`,
+      };
     }
     let line = item.line;
     if (typeof line === 'string' && line.trim() !== '') {

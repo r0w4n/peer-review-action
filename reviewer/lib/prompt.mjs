@@ -40,7 +40,8 @@ export function findLinkedIssueReferences(body, owner, repo) {
     'gi',
   );
   for (const match of text.matchAll(urlPattern)) add(Number.parseInt(match[1], 10), true);
-  const closingPattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#(\d+)\b/gi;
+  // Only local closing keywords count. Cross-repo references such as Fixes other/repo#34 are ignored.
+  const closingPattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)\b/gi;
   for (const match of text.matchAll(closingPattern)) add(Number.parseInt(match[1], 10), true);
   const hashPattern = /(?<![A-Za-z0-9_/#-])#(\d+)\b/g;
   for (const match of text.matchAll(hashPattern)) add(Number.parseInt(match[1], 10), false);

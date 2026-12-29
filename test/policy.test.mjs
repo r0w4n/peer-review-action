@@ -7,6 +7,7 @@ import {
   evaluateAutoMergePreconditions,
   evaluateRequiredProtection,
   forkManualExceptionOutcome,
+  isReviewerLogin,
   supersededConclusion,
 } from '../reviewer/lib/policy.mjs';
 
@@ -22,6 +23,14 @@ test('fork PR check fails closed with manual review required', () => {
   assert.match(outcome.title, /manual review required/i);
   assert.match(outcome.summary, /manual review required/i);
   assert.equal(outcome.extra.auto_merge_armed, false);
+});
+
+test('reviewer login accepts REST and GraphQL Actions bot logins', () => {
+  assert.equal(isReviewerLogin('github-actions[bot]', 'github-actions'), true);
+  assert.equal(isReviewerLogin('github-actions', 'github-actions'), true);
+  assert.equal(isReviewerLogin('github-actions[bot]', 'github-actions[bot]'), true);
+  assert.equal(isReviewerLogin('some-user', 'github-actions'), false);
+  assert.equal(isReviewerLogin('', 'github-actions'), false);
 });
 
 test('superseded conclusion is neutral only when the head SHA moved', () => {

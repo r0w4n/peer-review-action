@@ -116,7 +116,7 @@ export function classifyFile(file) {
   const generated = isGeneratedPath(filePath);
   const excluded = generated;
   const missingPatch = !hasPatch && !binary && additions + deletions > 0 && !excluded;
-  const protectedPath = isProtectedPath(filePath);
+  const protectedPath = isProtectedPath(filePath) || (previousPath ? isProtectedPath(previousPath) : false);
   const lockfile = isLockfile(filePath) || (previousPath ? isLockfile(previousPath) : false);
   const submodule = hasPatch && file.patch.includes('Subproject commit');
 

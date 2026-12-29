@@ -52,7 +52,7 @@ on:
     types: [opened, ready_for_review, synchronize, reopened, edited]
 
 permissions:
-  contents: read
+  contents: write
   pull-requests: write
   checks: write
   issues: read
@@ -78,9 +78,10 @@ Notes:
 - The workflow checks out its own implementation from
   `${{ job.workflow_repository }}` at `${{ job.workflow_sha }}` (the exact reusable workflow
   revision), never the consumer PR checkout.
-- Minimum permissions are `contents: read`, `pull-requests: write`, `checks: write`
-  (required to emit the `peer-review` check run) and `issues: read` when linked issues are
-  fetched. The called workflow cannot elevate caller permissions.
+- Minimum permissions are `contents: write` (required to arm auto-merge with the workflow
+  token), `pull-requests: write`, `checks: write` (required to emit the `peer-review` check
+  run) and `issues: read` when linked issues are fetched. The called workflow cannot elevate
+  caller permissions.
 - Merge queues are unsupported in v1 (`merge_group` is not handled). Dependabot PRs need
   explicit canary checks because their credential restrictions differ.
 - Conflicting PRs may not receive `synchronize` runs until conflicts resolve; this is
@@ -269,7 +270,8 @@ APPROVE is cosmetic/best-effort.
 `.github/workflows/self-test.yml` runs `node --test test/*.test.mjs` on every push and pull
 request. Unit tests cover configuration validation, provider retries and limits, prompt input
 limits, schema validation, fingerprints and thread matching, path policy and diff line parsing,
-fork fail-closed policy, auto-merge preconditions and the removal of the daily review budget.
+inline review payload shape, fork fail-closed policy, reviewer login matching, auto-merge
+preconditions and the removal of the daily review budget.
 
 ## Local checks
 
