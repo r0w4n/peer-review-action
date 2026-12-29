@@ -225,6 +225,11 @@ async function run() {
     prFetchError = error;
   }
 
+  // A ready_for_review event declares the PR ready. If the (API) metadata still
+  // reports draft, treat that flag as stale for this run so the review publishes.
+  // Only a draft flag present at the start of a ready_for_review run is stale;
+  // a draft flag appearing later (pre-publish re-read) is a real conversion.
+  const staleDraftOverride = readyForReview && pr.draft === true;
   const headSha = pr.head?.sha ?? eventPr.head?.sha;
   if (!headSha) {
     fail('Could not determine the PR head SHA.');
@@ -263,9 +268,11 @@ async function run() {
   // Every invoked run must fail closed when it cannot review. The caller's reusable
   // workflow job is itself a status check: returning 0 here would satisfy the gate
   // even if we never create the dedicated peer-review check.
-  // A ready_for_review event always runs a real review of the current head, even when
-  // the PR metadata (payload or API) still reports a stale draft flag: marking ready
-  // must overwrite any draft-era failing result rather than stand forever.
+  // `pr` here is the API response (getPull); if getPull failed we already returned
+  // above, so the event payload's draft flag is never consulted on this path.
+  // A ready_for_review event always runs a real review of the current head, even
+  // when the API still reports a stale draft flag: marking ready must overwrite
+  // any draft-era failing result rather than stand forever.
   if (pr.draft && !readyForReview) {
     return finish({
       conclusion: 'failure',
@@ -733,7 +740,7 @@ async function run() {
   const headMoved = current.head?.sha !== headSha;
   const prChanged =
     current.state !== 'open' ||
-    (current.draft && !readyForReview) ||
+    (current.draft && !staleDraftOverride) ||
     headMoved ||
     current.base?.ref !== baseBranch;
   let currentMergeBase = null;

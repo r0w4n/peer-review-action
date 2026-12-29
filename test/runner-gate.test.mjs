@@ -31,6 +31,7 @@ async function runCase({
   changes,
   env = {},
   moveHead = false,
+  secondFetchedPr = null,
   prFetchFails = false,
   reviewable = false,
   existingReview = false,
@@ -55,7 +56,13 @@ async function runCase({
         res.end('PR metadata unavailable');
         return;
       }
-      response = moveHead && pullReads > 1 ? pull({ head: { ...fetchedPr.head, sha: 'c'.repeat(40) } }) : fetchedPr;
+      if (pullReads > 1 && secondFetchedPr) {
+        response = secondFetchedPr;
+      } else if (moveHead && pullReads > 1) {
+        response = pull({ head: { ...fetchedPr.head, sha: 'c'.repeat(40) } });
+      } else {
+        response = fetchedPr;
+      }
     } else if (url === '/repos/owner/repo/check-runs' && req.method === 'POST') {
       checks.push({ ...body, id: checks.length + 1 });
       response = { id: checks.length };
@@ -209,4 +216,28 @@ test('PR metadata fetch failure takes precedence over stale draft event data', a
   assertGateClosed(result, 1);
   assert.match(result.checks[0].output.title, /could not read PR metadata/i);
   assert.match(result.checks[0].output.text, /category: infrastructure/);
+});
+
+test('ready_for_review with stale draft flag publishes a review', async () => {
+  const ready = await runCase({ eventPr: pull(), fetchedPr: pull({ draft: true }), action: 'ready_for_review', reviewable: true });
+  assert.equal(ready.code, 0, ready.output);
+  assert.equal(ready.checks[0].conclusion, 'success');
+  assert.equal(ready.reviews.length, 1);
+  assert.equal(ready.providerCalls.length, 1);
+  assert.equal(ready.reviews[0].commit_id, headSha);
+});
+
+test('ready_for_review with genuine draft conversion during review is superseded', async () => {
+  const ready = await runCase({
+    eventPr: pull(),
+    fetchedPr: pull({ draft: false }),
+    secondFetchedPr: pull({ draft: true }),
+    action: 'ready_for_review',
+    reviewable: true,
+  });
+  assert.equal(ready.code, 1, ready.output);
+  assert.equal(ready.checks[0].conclusion, 'failure');
+  assert.match(ready.checks[0].output.title, /superseded/i);
+  assert.equal(ready.reviews.length, 0);
+  assert.equal(ready.providerCalls.length, 1);
 });
