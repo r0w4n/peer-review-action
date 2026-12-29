@@ -248,26 +248,37 @@ async function run() {
     return conclusion === 'failure' ? 1 : 0;
   };
 
-  // Drafts are not reviewed. Converting to draft prevents publication and auto-merge arming.
+  // Every invoked run must fail closed when it cannot review. The caller's reusable
+  // workflow job is itself a status check: returning 0 here would satisfy the gate
+  // even if we never create the dedicated peer-review check.
   if (pr.draft) {
-    log('PR is a draft. Drafts are not reviewed; no check or review is published.');
-    return 0;
+    return finish({
+      conclusion: 'failure',
+      title: 'Peer review pending: draft PR',
+      summary: 'Draft PRs are not reviewed. Mark this PR ready for review to trigger a review of this head.',
+      category: 'draft',
+      extra: { head_sha: headSha, base_branch: baseBranch, auto_merge_armed: false },
+    });
   }
 
   // Closed or merged PRs are not reviewed.
   if (pr.state && pr.state !== 'open') {
-    log(`PR state is "${pr.state}". Closed or merged PRs are not reviewed; no check or review is published.`);
-    return 0;
+    return finish({
+      conclusion: 'failure',
+      title: 'Peer review unavailable: PR is not open',
+      summary: `PR state is "${pr.state}". No review was performed.`,
+      category: 'closed',
+      extra: { head_sha: headSha, base_branch: baseBranch, auto_merge_armed: false },
+    });
   }
 
-  // Metadata-only edits must not invalidate a completed assessment or replace a failed gate.
+  // Even metadata-only edits must run: a no-op would produce a successful
+  // workflow job for an unreviewed head. Completed reviews are reused below.
   if (event.action === 'edited') {
     const from = event.changes?.base?.ref?.from;
-    if (!from || from === baseBranch) {
-      log('Metadata-only edit (base ref unchanged). Existing review and check state is left untouched.');
-      return 0;
+    if (from && from !== baseBranch) {
+      log(`Base branch retargeted from "${from}" to "${baseBranch}". Re-reviewing against the new base.`);
     }
-    log(`Base branch retargeted from "${from}" to "${baseBranch}". Re-reviewing against the new base.`);
   }
 
   await checks.start();
@@ -745,9 +756,8 @@ async function run() {
     mergeBaseChanged = !currentMergeBase || currentMergeBase !== mergeBaseSha;
   }
   if (prChanged || mergeBaseChanged) {
-    // When the head SHA moved, this check run belongs to the old head and cannot satisfy the
-    // new head's gate, so neutral is safe. When the same head is now unreviewed for its new
-    // base/merge-base state, neutral would satisfy the current gate without a review, so fail closed.
+    // The workflow job is also a check on the old head; never let an unreviewed
+    // run finish successfully, even when its dedicated check belongs to an old SHA.
     const conclusion = supersededConclusion({ headMoved });
     log(`PR changed during review (head, base, merge-base, draft or open state). Publishing nothing; check is ${conclusion}.`);
     return finish({
