@@ -213,6 +213,7 @@ async function run() {
     fail('This reusable workflow only supports pull_request events. Merge queues (merge_group) are not supported in v1.');
     return 1;
   }
+  const readyForReview = event.action === 'ready_for_review';
   const number = eventPr.number;
   const gh = new GitHub({ token });
 
@@ -262,7 +263,10 @@ async function run() {
   // Every invoked run must fail closed when it cannot review. The caller's reusable
   // workflow job is itself a status check: returning 0 here would satisfy the gate
   // even if we never create the dedicated peer-review check.
-  if (pr.draft) {
+  // A ready_for_review event always runs a real review of the current head, even when
+  // the PR metadata (payload or API) still reports a stale draft flag: marking ready
+  // must overwrite any draft-era failing result rather than stand forever.
+  if (pr.draft && !readyForReview) {
     return finish({
       conclusion: 'failure',
       title: 'Peer review pending: draft PR',
@@ -728,7 +732,10 @@ async function run() {
   }
   const headMoved = current.head?.sha !== headSha;
   const prChanged =
-    current.state !== 'open' || current.draft || headMoved || current.base?.ref !== baseBranch;
+    current.state !== 'open' ||
+    (current.draft && !readyForReview) ||
+    headMoved ||
+    current.base?.ref !== baseBranch;
   let currentMergeBase = null;
   let mergeBaseChanged = false;
   if (!prChanged) {
