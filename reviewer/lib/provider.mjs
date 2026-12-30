@@ -63,9 +63,53 @@ function buildRequestBody({ modelId, messages }) {
     messages,
     max_tokens: LIMITS.maxOutputTokens,
     temperature: 0,
-    stream: false,
+    stream: true,
+    stream_options: { include_usage: true },
     response_format: { type: 'json_object' },
   };
+}
+
+
+// Providers cancel long non-streaming requests (OpenCode Go: HTTP 499 after
+// ~5 minutes). Stream the completion and reassemble it into the same shape
+// the non-streaming response had, so callers are unchanged.
+async function readStreamedCompletion(response) {
+  const contentType = response.headers?.get?.('content-type') ?? '';
+  if (!contentType.includes('text/event-stream') || !response.body) {
+    return response.text();
+  }
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let content = '';
+  let finishReason = null;
+  let usage = null;
+  const consume = (line) => {
+    if (!line.startsWith('data:')) return;
+    const data = line.slice(5).trim();
+    if (!data || data === '[DONE]') return;
+    let chunk;
+    try { chunk = JSON.parse(data); } catch { return; }
+    if (chunk.usage) usage = chunk.usage;
+    const choice = chunk.choices?.[0];
+    if (!choice) return;
+    const delta = choice.delta ?? choice.message ?? {};
+    content += extractContent(delta);
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+  };
+  for await (const bytes of response.body) {
+    buffer += decoder.decode(bytes, { stream: true });
+    let index;
+    while ((index = buffer.indexOf('\n')) >= 0) {
+      consume(buffer.slice(0, index).trim());
+      buffer = buffer.slice(index + 1);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) consume(buffer.trim());
+  return JSON.stringify({
+    choices: [{ message: { content }, finish_reason: finishReason }],
+    usage,
+  });
 }
 
 /**
@@ -151,7 +195,7 @@ export async function callProvider({
 
     let text;
     try {
-      text = await response.text();
+      text = response.ok ? await readStreamedCompletion(response) : await response.text();
     } catch (error) {
       lastFailure = {
         ok: false,
