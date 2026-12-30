@@ -225,6 +225,7 @@ async function settleAutoMerge({ gh, owner, repo, pr, allowed, reason }) {
 }
 
 async function run() {
+  log(`Starting peer review: event=${process.env.GITHUB_EVENT_NAME ?? '?'} repo=${process.env.GITHUB_REPOSITORY ?? '?'} model=${process.env.REVIEW_MODEL ?? '(unset)'}`);
   const token = (process.env.GITHUB_TOKEN ?? '').trim();
   if (!token) {
     fail('GITHUB_TOKEN is not available. The caller must let GitHub pass the automatic token. Zero model calls made.');
@@ -295,6 +296,8 @@ async function run() {
         });
       }
     }
+    log(`Outcome: ${conclusion} (${category}) — ${title}`);
+    log(`Summary: ${summary}`);
     const text = renderCheckText({ category, infrastructure, ...extra });
     const updated = await checks.complete(conclusion, title, summary, text);
     if (!updated) {
