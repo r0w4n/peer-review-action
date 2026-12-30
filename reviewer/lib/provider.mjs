@@ -3,7 +3,7 @@ import { PROVIDERS } from './config.mjs';
 
 export const LIMITS = {
   maxAttempts: 3,
-  maxOutputTokens: 8000,
+  maxOutputTokens: 32000,
   maxWallMs: 5 * 60 * 1000,
   maxInputChars: 2000000,
   requestTimeoutMs: 120000,
