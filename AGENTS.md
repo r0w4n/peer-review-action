@@ -33,3 +33,5 @@ Implementing agents may merge their own ordinary PRs once peer review on the exa
 ## Cleanup and report
 
 Once the PR is open and the branch pushed, delete the worktree; leave no stray branches, worktrees or uncommitted changes. Report summary, files changed, checks actually run including failures, branch, PR URL, and state explicitly that `main` was not pushed directly. Report honestly what you could not verify; distinguish merged from visibly working on the canary.
+
+Every PR that fully completes an issue must carry a closing keyword in its body — Fixes #<n> (or Closes/Resolves) — so GitHub auto-closes the issue on merge. A PR completing several issues lists a keyword per issue. Partial or preparatory work uses a non-closing reference instead, so the issue stays open until its acceptance criteria are met. Linking without a keyword leaves implemented issues open.
