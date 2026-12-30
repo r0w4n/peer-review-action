@@ -278,7 +278,6 @@ async function run() {
     state.finished = true;
     if (
       conclusion === 'failure' &&
-      !prFetchError &&
       ['blocking', 'incomplete', 'infrastructure', 'config'].includes(category) &&
       extra.auto_merge === undefined
     ) {

@@ -199,7 +199,8 @@ verified required protection for `peer-review`. Arming never counts as approval;
 still hold the required check. On a blocking or incomplete verdict, auto-merge is not armed. If
 squash auto-merge was already armed from an earlier clean head, the workflow disarms it on blocking,
 incomplete, infrastructure or configuration failures and reports
-`status: disarmed`, or reports `status: disarm_failed` with the reason if it cannot be disarmed.
+`status: disarmed`, or reports `status: disarm_failed` with the reason if it cannot be disarmed. If the PR metadata re-read
+fails with an infrastructure error, the event payload's auto-merge data is used to disarm.
 The workflow never direct-merges, never bypasses checks, never replaces an existing merge method
 and never arms fork PRs. If auto-merge is already armed with another merge method, it is left
 unchanged and reported as not armed. Inability to arm (unprotected parent branch, stacked child
