@@ -193,14 +193,17 @@ failures such as a provider 429 and never spend implementation effort on them.
 
 ## Auto-merge
 
-The workflow arms **squash** auto-merge itself through the GraphQL API, idempotently, on
-ready non-fork PRs whose target branch has verified required protection for `peer-review`.
-Arming never counts as approval; blocking findings still hold the required check. The workflow
-never direct-merges, never bypasses checks, never replaces an existing merge method and never
-arms fork PRs. If auto-merge is already armed with another merge method, it is left unchanged
-and reported as not armed. Inability to arm (unprotected parent branch, stacked child waiting
-for retargeting to a protected branch, missing protection read access, API error) is reported
-separately from the verdict in the check output.
+The workflow arms **squash** auto-merge itself through the GraphQL API, idempotently, only on a
+clean verdict with no outstanding blocking threads, on ready non-fork PRs whose target branch has
+verified required protection for `peer-review`. Arming never counts as approval; blocking findings
+still hold the required check. On a blocking or incomplete verdict, auto-merge is not armed. If
+squash auto-merge was already armed from an earlier clean head, the workflow disarms it and reports
+`status: disarmed`, or reports `status: disarm_failed` with the reason if it cannot be disarmed.
+The workflow never direct-merges, never bypasses checks, never replaces an existing merge method
+and never arms fork PRs. If auto-merge is already armed with another merge method, it is left
+unchanged and reported as not armed. Inability to arm (unprotected parent branch, stacked child
+waiting for retargeting to a protected branch, missing protection read access, API error) is
+reported separately from the verdict in the check output.
 
 Stacked child PRs target an unprotected parent branch: protection verification fails, so
 auto-merge is not armed until the child is retargeted to a protected branch. Eligibility is

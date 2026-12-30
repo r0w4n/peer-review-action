@@ -53,6 +53,28 @@ export function evaluateAutoMergePreconditions(pr) {
   return { ok: true };
 }
 
+export function evaluateAutoMergeVerdict({ verdict, outstandingThreads = 0 } = {}) {
+  if (verdict !== 'clean') {
+    return {
+      ok: false,
+      status: 'not_armed',
+      armed: false,
+      reason: `review verdict is "${verdict ?? 'unknown'}"; auto-merge is armed only on a clean verdict`,
+    };
+  }
+  if (outstandingThreads > 0) {
+    return {
+      ok: false,
+      status: 'not_armed',
+      armed: false,
+      reason:
+        `${outstandingThreads} outstanding blocking thread(s) remain; ` +
+        'auto-merge is armed only on a clean verdict with no outstanding blocking threads',
+    };
+  }
+  return { ok: true };
+}
+
 export function evaluateRequiredProtection({ baseBranch, protectionVerified }) {
   if (!protectionVerified) {
     return {

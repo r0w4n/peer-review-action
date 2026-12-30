@@ -20,6 +20,7 @@ import {
 } from './lib/paths.mjs';
 import {
   evaluateAutoMergePreconditions,
+  evaluateAutoMergeVerdict,
   evaluateRequiredProtection,
   forkManualExceptionOutcome,
   isReviewerLogin,
@@ -191,6 +192,38 @@ async function armAutoMerge({ gh, owner, repo, pr }) {
   }
 }
 
+async function settleAutoMerge({ gh, owner, repo, pr, allowed, reason }) {
+  if (allowed) return armAutoMerge({ gh, owner, repo, pr });
+  const method = String(pr?.auto_merge?.merge_method ?? '').toUpperCase();
+  if (pr?.auto_merge && method === 'SQUASH') {
+    if (!pr.node_id) {
+      return {
+        armed: true,
+        status: 'disarm_failed',
+        reason: `auto-merge remains armed but ${reason}; could not disarm: PR node id is missing`,
+      };
+    }
+    try {
+      await gh.disableAutoMerge(pr.node_id);
+      return { armed: false, status: 'disarmed', reason: `squash auto-merge disarmed: ${reason}` };
+    } catch (error) {
+      return {
+        armed: true,
+        status: 'disarm_failed',
+        reason: `auto-merge remains armed but ${reason}; could not disarm: ${error.message}`,
+      };
+    }
+  }
+  if (pr?.auto_merge) {
+    return {
+      armed: false,
+      status: 'not_armed',
+      reason: `auto-merge is already armed with merge method ${method || 'unknown'}; not replacing an existing merge method`,
+    };
+  }
+  return { armed: false, status: 'not_armed', reason };
+}
+
 async function run() {
   const token = (process.env.GITHUB_TOKEN ?? '').trim();
   if (!token) {
@@ -221,6 +254,7 @@ async function run() {
   let prFetchError = null;
   try {
     pr = await gh.getPull(owner, repo, number);
+    state.latestPr = pr;
   } catch (error) {
     prFetchError = error;
   }
@@ -242,6 +276,26 @@ async function run() {
   const finish = async ({ conclusion, title, summary, category, infrastructure = false, extra = {} }) => {
     if (state.finished) return conclusion === 'failure' ? 1 : 0;
     state.finished = true;
+    if (
+      conclusion === 'failure' &&
+      !prFetchError &&
+      ['blocking', 'incomplete', 'infrastructure'].includes(category) &&
+      extra.auto_merge === undefined
+    ) {
+      const candidate = state.latestPr ?? pr;
+      const candidateIsFork =
+        !candidate?.head?.repo?.full_name || candidate.head.repo.full_name !== candidate?.base?.repo?.full_name;
+      if (candidate?.state === 'open' && !candidate.draft && !candidateIsFork) {
+        extra.auto_merge = await settleAutoMerge({
+          gh,
+          owner,
+          repo,
+          pr: candidate,
+          allowed: false,
+          reason: `review outcome is ${category}; auto-merge is armed only on a clean verdict`,
+        });
+      }
+    }
     const text = renderCheckText({ category, infrastructure, ...extra });
     const updated = await checks.complete(conclusion, title, summary, text);
     if (!updated) {
@@ -403,12 +457,18 @@ async function run() {
       }
     }
     log(`Existing completed review for head ${headSha.slice(0, 12)} on base "${baseBranch}" reused; zero model calls.`);
-    let autoMerge = null;
-    try {
-      autoMerge = await armAutoMerge({ gh, owner, repo, pr });
-    } catch (error) {
-      autoMerge = { armed: false, status: 'not_armed', reason: error.message };
-    }
+    const autoMergeDecision = evaluateAutoMergeVerdict({
+      verdict: clean ? 'clean' : 'blocking',
+      outstandingThreads: outstanding.length,
+    });
+    const autoMerge = await settleAutoMerge({
+      gh,
+      owner,
+      repo,
+      pr,
+      allowed: autoMergeDecision.ok,
+      reason: autoMergeDecision.reason,
+    });
     if (clean && outstanding.length > 0) {
       return finish({
         conclusion: 'failure',
@@ -737,6 +797,7 @@ async function run() {
       },
     });
   }
+  state.latestPr = current;
   const headMoved = current.head?.sha !== headSha;
   const prChanged =
     current.state !== 'open' ||
@@ -929,13 +990,19 @@ async function run() {
     }
   }
 
-  // Auto-merge arming is separate from the review verdict.
-  let autoMerge = null;
-  try {
-    autoMerge = await armAutoMerge({ gh, owner, repo, pr: current });
-  } catch (error) {
-    autoMerge = { armed: false, status: 'not_armed', reason: error.message };
-  }
+  // Auto-merge is armed only on a clean verdict with no outstanding blocking threads.
+  const autoMergeDecision = evaluateAutoMergeVerdict({
+    verdict,
+    outstandingThreads: retainedThreads.length,
+  });
+  const autoMerge = await settleAutoMerge({
+    gh,
+    owner,
+    repo,
+    pr: current,
+    allowed: autoMergeDecision.ok,
+    reason: autoMergeDecision.reason,
+  });
 
   const reviewUrl = publishedReview?.html_url ?? null;
   const finalExtra = {

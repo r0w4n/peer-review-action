@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   evaluateAutoMergePreconditions,
+  evaluateAutoMergeVerdict,
   evaluateRequiredProtection,
   forkManualExceptionOutcome,
   isReviewerLogin,
@@ -70,6 +71,20 @@ test('auto-merge preconditions block forks, non-ready PRs, and existing merge me
   assert.equal(squashDecision.ok, false);
   assert.equal(squashDecision.armed, true);
   assert.equal(squashDecision.status, 'already_armed');
+});
+
+test('auto-merge verdict check allows only a clean verdict with no outstanding blocking threads', () => {
+  assert.equal(evaluateAutoMergeVerdict({ verdict: 'clean', outstandingThreads: 0 }).ok, true);
+
+  const blocking = evaluateAutoMergeVerdict({ verdict: 'blocking', outstandingThreads: 0 });
+  assert.equal(blocking.ok, false);
+  assert.equal(blocking.armed, false);
+  assert.match(blocking.reason, /clean verdict/);
+
+  const outstanding = evaluateAutoMergeVerdict({ verdict: 'clean', outstandingThreads: 1 });
+  assert.equal(outstanding.ok, false);
+  assert.equal(outstanding.armed, false);
+  assert.match(outstanding.reason, /outstanding blocking thread/);
 });
 
 test('stacked child on an unprotected parent branch is not armed', () => {
