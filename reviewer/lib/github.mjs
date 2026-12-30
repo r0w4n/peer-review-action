@@ -239,6 +239,17 @@ export class GitHub {
     );
   }
 
+  async disableAutoMerge(prNodeId) {
+    await this.graphql(
+      `mutation($prId: ID!) {
+        disablePullRequestAutoMerge(input: { pullRequestId: $prId }) {
+          pullRequest { autoMergeRequest { enabledAt mergeMethod } }
+        }
+      }`,
+      { prId: prNodeId },
+    );
+  }
+
   async getAppliedRules(owner, repo, branch) {
     try {
       const data = await this.request(

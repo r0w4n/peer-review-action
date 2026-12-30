@@ -13,7 +13,7 @@ A reusable GitHub workflow plus a bounded, non-agentic reviewer (`reviewer/revie
 - The reviewer judges against the originating/linked issue and acceptance criteria, not the diff alone, and states the linked issue or none.
 - Bounded inference: normally one model request, hard maximum three, five minutes, 8k output, zero tools. No PR code execution, no tools, schema-validate model output. No default model, no fallback, no `secrets: inherit`; caller passes model and provider secret explicitly.
 - Thread resolution only for positively verified fixes; never human threads. Review identity binds repo, PR, head, base and merge-base; a stale verdict never satisfies a moved head.
-- Auto-merge is armed only for eligible trusted ready PRs targeting protected branches, after verifying the required-check protection exists. GitHub merges; this action never merges directly. Stacked children wait for retargeting. Forks never auto-merge and never satisfy the gate.
+- Auto-merge is armed only on a clean verdict with no outstanding blocking threads, for eligible trusted ready PRs targeting protected branches, after verifying the required-check protection exists. On blocking or incomplete verdicts it is not armed, and squash auto-merge armed from an earlier clean head is disarmed on blocking, incomplete, infrastructure or configuration failures or reported. GitHub merges; this action never merges directly. Stacked children wait for retargeting. Forks never auto-merge and never satisfy the gate.
 - Only owner/automation pushes to same-repo branches are trusted with secrets; everything else is a fork/manual exception.
 
 ## Local lifecycle

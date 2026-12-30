@@ -35,6 +35,13 @@ async function runCase({
   prFetchFails = false,
   reviewable = false,
   existingReview = false,
+  existingReviewVerdict = 'clean',
+  findings = [],
+  modelResponse = null,
+  protectionVerified = false,
+  disableAutoMergeFails = false,
+  mergeBaseFails = false,
+  reviewThreads = [],
 }) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'peer-review-gate-'));
   const eventPath = path.join(temp, 'event.json');
@@ -42,6 +49,7 @@ async function runCase({
   const checks = [];
   const reviews = [];
   const providerCalls = [];
+  const autoMergeCalls = [];
   let pullReads = 0;
   const server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -70,6 +78,11 @@ async function runCase({
       Object.assign(checks[Number(url.split('/').at(-1)) - 1], body);
       response = {};
     } else if (url.startsWith('/repos/owner/repo/compare/')) {
+      if (mergeBaseFails) {
+        res.writeHead(500);
+        res.end('compare unavailable');
+        return;
+      }
       response = { merge_base_commit: { sha: baseSha } };
     } else if (url.startsWith('/repos/owner/repo/pulls/10/files')) {
       response = reviewable ? [{
@@ -85,7 +98,7 @@ async function runCase({
         commit_id: headSha,
         state: 'COMMENTED',
         user: { login: 'github-actions[bot]', type: 'Bot' },
-        body: `<!-- peer-review-action:v1 -->\n<!-- peer-review-base: main -->\n<!-- peer-review-head: ${headSha} -->\n<!-- peer-review-merge-base: ${baseSha} -->\n<!-- peer-review-verdict: clean -->`,
+        body: `<!-- peer-review-action:v1 -->\n<!-- peer-review-base: main -->\n<!-- peer-review-head: ${headSha} -->\n<!-- peer-review-merge-base: ${baseSha} -->\n<!-- peer-review-verdict: ${existingReviewVerdict} -->`,
         html_url: 'https://example.test/review/existing',
       }] : [];
     } else if (url === '/chat/completions') {
@@ -93,12 +106,14 @@ async function runCase({
       response = {
         choices: [{
           message: {
-            content: JSON.stringify({
-              summary: 'Reviewed the changed file.',
-              findings: [],
-              coverage: [{ file: 'src/a.js', status: 'reviewed' }],
-              outstanding: [],
-            }),
+            content:
+              modelResponse ??
+              JSON.stringify({
+                summary: 'Reviewed the changed file.',
+                findings,
+                coverage: [{ file: 'src/a.js', status: 'reviewed' }],
+                outstanding: [],
+              }),
           },
           finish_reason: 'stop',
         }],
@@ -110,10 +125,22 @@ async function runCase({
     } else if (url === '/graphql') {
       if (body.query.includes('viewer { login }')) response = { data: { viewer: { login: 'github-actions' } } };
       else if (body.query.includes('reviewThreads(')) {
-        response = { data: { repository: { pullRequest: { reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } } };
+        response = { data: { repository: { pullRequest: { reviewThreads: { nodes: reviewThreads, pageInfo: { hasNextPage: false } } } } } };
+      } else if (body.query.includes('enablePullRequestAutoMerge')) {
+        autoMergeCalls.push({ type: 'enable', prId: body.variables?.prId });
+        response = { data: { enablePullRequestAutoMerge: { pullRequest: { autoMergeRequest: { enabledAt: '2026-12-30T00:00:00Z', mergeMethod: 'SQUASH' } } } } };
+      } else if (body.query.includes('disablePullRequestAutoMerge')) {
+        autoMergeCalls.push({ type: 'disable', prId: body.variables?.prId });
+        response = disableAutoMergeFails
+          ? { errors: [{ message: 'forbidden' }] }
+          : { data: { disablePullRequestAutoMerge: { pullRequest: { autoMergeRequest: null } } } };
       } else response = { data: {} };
-    } else if (url.startsWith('/repos/owner/repo/rules/') || url.includes('/protection/required_status_checks')) {
-      response = [];
+    } else if (url.startsWith('/repos/owner/repo/rules/')) {
+      response = protectionVerified
+        ? [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'peer-review' }] } }]
+        : [];
+    } else if (url.includes('/protection/required_status_checks')) {
+      response = protectionVerified ? { contexts: ['peer-review'] } : {};
     } else {
       res.writeHead(404);
       res.end(`unexpected ${req.method} ${url}`);
@@ -145,7 +172,7 @@ async function runCase({
       child.on('error', reject);
       child.on('close', resolve);
     });
-    return { code, checks, reviews, providerCalls, pullReads, output };
+    return { code, checks, reviews, providerCalls, autoMergeCalls, pullReads, output };
   } finally {
     server.close();
     fs.rmSync(temp, { recursive: true, force: true });
@@ -218,6 +245,18 @@ test('PR metadata fetch failure takes precedence over stale draft event data', a
   assert.match(result.checks[0].output.text, /category: infrastructure/);
 });
 
+test('PR metadata fetch failure still disarms squash auto-merge from event data', async () => {
+  const result = await runCase({
+    eventPr: pull({ auto_merge: { merge_method: 'squash' } }),
+    prFetchFails: true,
+  });
+  assertGateClosed(result, 1);
+  assert.match(result.checks[0].output.title, /could not read PR metadata/i);
+  assert.match(result.checks[0].output.text, /category: infrastructure/);
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"disarmed"/);
+});
+
 test('ready_for_review with stale draft flag publishes a review', async () => {
   const ready = await runCase({ eventPr: pull(), fetchedPr: pull({ draft: true }), action: 'ready_for_review', reviewable: true });
   assert.equal(ready.code, 0, ready.output);
@@ -240,4 +279,172 @@ test('ready_for_review with genuine draft conversion during review is superseded
   assert.match(ready.checks[0].output.title, /superseded/i);
   assert.equal(ready.reviews.length, 0);
   assert.equal(ready.providerCalls.length, 1);
+});
+
+test('clean verdict arms squash auto-merge when target branch protection is verified', async () => {
+  const result = await runCase({ reviewable: true, protectionVerified: true });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'enable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"armed"/);
+});
+
+test('blocking verdict does not arm auto-merge even when target branch protection is verified', async () => {
+  const result = await runCase({
+    reviewable: true,
+    protectionVerified: true,
+    findings: [
+      { severity: 'blocking', file: 'src/a.js', line: 1, title: 'Bug', body: 'Fix the bug.' },
+    ],
+  });
+  assert.equal(result.code, 1, result.output);
+  assert.equal(result.checks[0].conclusion, 'failure');
+  assert.deepEqual(result.autoMergeCalls, []);
+  assert.match(result.checks[0].output.text, /auto_merge: .*"status":"not_armed"/);
+  assert.match(result.checks[0].output.text, /auto_merge: .*"armed":false/);
+  assert.match(result.checks[0].output.text, /clean verdict/);
+});
+
+test('clean then blocking disarms squash auto-merge armed from an earlier clean head', async () => {
+  const result = await runCase({
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+    reviewable: true,
+    protectionVerified: true,
+    findings: [
+      { severity: 'blocking', file: 'src/a.js', line: 1, title: 'Bug', body: 'Fix the bug.' },
+    ],
+  });
+  assert.equal(result.code, 1, result.output);
+  assert.equal(result.checks[0].conclusion, 'failure');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"disarmed"/);
+  assert.match(result.checks[0].output.text, /"armed":false/);
+});
+
+test('disarm failure is reported clearly and does not hide the blocking verdict', async () => {
+  const result = await runCase({
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+    reviewable: true,
+    disableAutoMergeFails: true,
+    findings: [
+      { severity: 'blocking', file: 'src/a.js', line: 1, title: 'Bug', body: 'Fix the bug.' },
+    ],
+  });
+  assert.equal(result.code, 1, result.output);
+  assert.equal(result.checks[0].conclusion, 'failure');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"disarm_failed"/);
+  assert.match(result.checks[0].output.text, /auto-merge remains armed/);
+  assert.match(result.checks[0].output.text, /forbidden/);
+});
+
+test('infrastructure failure disarms squash auto-merge armed from an earlier clean head', async () => {
+  const result = await runCase({
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+    mergeBaseFails: true,
+  });
+  assert.equal(result.code, 1, result.output);
+  assert.equal(result.checks[0].conclusion, 'failure');
+  assert.match(result.checks[0].output.text, /category: infrastructure/);
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"disarmed"/);
+});
+
+test('config failure disarms squash auto-merge armed from an earlier clean head', async () => {
+  const result = await runCase({
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+    env: { REVIEW_MODEL: '' },
+  });
+  assert.equal(result.code, 1, result.output);
+  assert.equal(result.checks[0].conclusion, 'failure');
+  assert.match(result.checks[0].output.text, /category: config/);
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"disarmed"/);
+});
+
+test('incomplete review disarms squash auto-merge armed from an earlier clean head', async () => {
+  const result = await runCase({
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+    reviewable: true,
+    protectionVerified: true,
+    modelResponse: JSON.stringify({ summary: 'Incomplete output.' }),
+  });
+  assert.equal(result.code, 1, result.output);
+  assert.equal(result.checks[0].conclusion, 'failure');
+  assert.match(result.checks[0].output.text, /category: incomplete/);
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"disarmed"/);
+});
+
+test('reused blocking review disarms squash auto-merge armed from an earlier clean head', async () => {
+  const result = await runCase({
+    action: 'edited',
+    reviewable: true,
+    existingReview: true,
+    existingReviewVerdict: 'blocking',
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+  });
+  assert.equal(result.code, 1, result.output);
+  assert.equal(result.checks[0].conclusion, 'failure');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"disarmed"/);
+});
+
+test('reused clean review reports existing squash auto-merge as already armed without a second mutation', async () => {
+  const result = await runCase({
+    action: 'edited',
+    reviewable: true,
+    existingReview: true,
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.deepEqual(result.autoMergeCalls, []);
+  assert.match(result.checks[0].output.text, /"status":"already_armed"/);
+});
+
+test('reused clean review with unresolved blocking threads disarms squash auto-merge', async () => {
+  const result = await runCase({
+    action: 'edited',
+    reviewable: true,
+    existingReview: true,
+    existingReviewVerdict: 'clean',
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+    reviewThreads: [{
+      id: 'T1',
+      isResolved: false,
+      path: 'src/a.js',
+      line: 1,
+      comments: {
+        nodes: [{
+          id: 'C1',
+          body:
+            '<!-- peer-review-action:v1 -->\n' +
+            '<!-- peer-review-fingerprint: deadbeefdeadbeef -->\n' +
+            '<!-- peer-review-severity: blocking -->\n' +
+            '**Blocking: Bug**\n\nFix the bug.',
+          author: { __typename: 'Bot', login: 'github-actions[bot]' },
+        }],
+      },
+    }],
+  });
+  assert.equal(result.code, 1, result.output);
+  assert.equal(result.checks[0].conclusion, 'failure');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"disarmed"/);
+});
+
+test('non-squash armed auto-merge is left unchanged and reported as not armed', async () => {
+  const result = await runCase({
+    fetchedPr: pull({ auto_merge: { merge_method: 'merge' } }),
+    reviewable: true,
+    protectionVerified: true,
+    findings: [
+      { severity: 'blocking', file: 'src/a.js', line: 1, title: 'Bug', body: 'Fix the bug.' },
+    ],
+  });
+  assert.equal(result.code, 1, result.output);
+  assert.deepEqual(result.autoMergeCalls, []);
+  assert.match(result.checks[0].output.text, /"status":"not_armed"/);
+  assert.match(result.checks[0].output.text, /not replacing an existing merge method/);
+  assert.match(result.checks[0].output.text, /MERGE/);
 });
