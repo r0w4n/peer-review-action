@@ -279,7 +279,7 @@ async function run() {
     if (
       conclusion === 'failure' &&
       !prFetchError &&
-      ['blocking', 'incomplete', 'infrastructure'].includes(category) &&
+      ['blocking', 'incomplete', 'infrastructure', 'config'].includes(category) &&
       extra.auto_merge === undefined
     ) {
       const candidate = state.latestPr ?? pr;

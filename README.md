@@ -197,7 +197,8 @@ The workflow arms **squash** auto-merge itself through the GraphQL API, idempote
 clean verdict with no outstanding blocking threads, on ready non-fork PRs whose target branch has
 verified required protection for `peer-review`. Arming never counts as approval; blocking findings
 still hold the required check. On a blocking or incomplete verdict, auto-merge is not armed. If
-squash auto-merge was already armed from an earlier clean head, the workflow disarms it and reports
+squash auto-merge was already armed from an earlier clean head, the workflow disarms it on blocking,
+incomplete, infrastructure or configuration failures and reports
 `status: disarmed`, or reports `status: disarm_failed` with the reason if it cannot be disarmed.
 The workflow never direct-merges, never bypasses checks, never replaces an existing merge method
 and never arms fork PRs. If auto-merge is already armed with another merge method, it is left

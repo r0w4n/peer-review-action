@@ -319,6 +319,18 @@ test('disarm failure is reported clearly and does not hide the blocking verdict'
   assert.match(result.checks[0].output.text, /forbidden/);
 });
 
+test('config failure disarms squash auto-merge armed from an earlier clean head', async () => {
+  const result = await runCase({
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+    env: { REVIEW_MODEL: '' },
+  });
+  assert.equal(result.code, 1, result.output);
+  assert.equal(result.checks[0].conclusion, 'failure');
+  assert.match(result.checks[0].output.text, /category: config/);
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"disarmed"/);
+});
+
 test('incomplete review disarms squash auto-merge armed from an earlier clean head', async () => {
   const result = await runCase({
     fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
