@@ -5,7 +5,7 @@ export const LIMITS = {
   maxAttempts: 3,
   maxOutputTokens: 8000,
   maxWallMs: 5 * 60 * 1000,
-  maxInputChars: 200000,
+  maxInputChars: 2000000,
   requestTimeoutMs: 120000,
 };
 
