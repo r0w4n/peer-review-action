@@ -4,9 +4,9 @@ import { PROVIDERS } from './config.mjs';
 export const LIMITS = {
   maxAttempts: 3,
   maxOutputTokens: 32000,
-  maxWallMs: 5 * 60 * 1000,
+  maxWallMs: 30 * 60 * 1000,
   maxInputChars: 2000000,
-  requestTimeoutMs: 120000,
+  requestTimeoutMs: 25 * 60 * 1000,
 };
 
 // Optional price table in USD per million tokens. Unknown models report null cost.
