@@ -26,6 +26,8 @@ Run your own code-review function on the diff before pushing. Do not merely high
 
 When local review passes and tests are green, push to origin and open one PR against `main` linking the issue, with check results in the PR body. Never push to `main`, never force-push, never bypass hooks or protections.
 
+Every PR that implements an issue must carry a closing keyword in its body — Fixes #<n> (or Closes/Resolves) — so GitHub auto-closes the issue on merge. A PR implementing several issues lists a keyword per issue. Linking without a keyword leaves implemented issues open.
+
 ## Merge authority (standing)
 
 Implementing agents may merge their own ordinary PRs once peer review on the exact current head says mergeable, required CI is green on that head, and no unresolved threads remain. A reviewer agent may merge or arm auto-merge on PRs it reviewed to completion on the exact head, never its own work. Protected `.github/` and trust-boundary changes always come to the owner. Report each merge with PR title and link.
