@@ -38,7 +38,7 @@ jobs:
     # Caller job names are stable API. Do not rename without a documented migration.
     name: reviewer
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 35
     env:
       REVIEW_MODEL: ${{ inputs.review_model }}
       IMPLEMENTER_MODEL: ${{ inputs.implementer_model }}
