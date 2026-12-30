@@ -146,3 +146,23 @@ test('deriveSessionId is stable and estimateCostUsd is null for unknown models',
   assert.equal(deriveSessionId('seed'), deriveSessionId('seed'));
   assert.equal(estimateCostUsd('subq-savant-1.5', { input_tokens: 1, output_tokens: 1 }), null);
 });
+
+test('streams the completion and reassembles content, finish reason and usage', async () => {
+  const sse = [
+    'data: {"choices":[{"delta":{"content":"{\\"summ"},"finish_reason":null}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"ary\\":\\"ok\\"}"},"finish_reason":"stop"}]}\n\n',
+    'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}\n\n',
+    'data: [DONE]\n\n',
+  ].join('');
+  let sentBody;
+  const fetchImpl = async (url, init) => {
+    sentBody = JSON.parse(init.body);
+    return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const result = await callProvider({ ...baseArgs(), fetchImpl });
+  assert.equal(sentBody.stream, true);
+  assert.equal(result.ok, true);
+  assert.equal(result.text, '{"summary":"ok"}');
+  assert.equal(result.finishReason, 'stop');
+  assert.deepEqual(result.usage, { input_tokens: 100, output_tokens: 20, total_tokens: 120 });
+});
