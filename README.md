@@ -19,11 +19,27 @@ One authority per merge requirement. The reviewer never participates in delivery
 
 ## Consumer setup
 
-### 1. Repository variable and secrets
+### 1. GitHub App, repository variable and secrets
 
 Set these in the consumer repository (never in this action repo; its secrets are unavailable to
 caller runs):
 
+- Dedicated GitHub App `r0w4n-peer-review`: register/create the app owned by the repository
+  owner and install it on every consumer repository (or on the owner account for all
+  repositories). Grant the installation these repository permissions:
+  - `Contents`: read and write (arm auto-merge and let GitHub perform the merge as the app)
+  - `Pull requests`: read and write (publish reviews, resolve reviewer threads, arm/disarm
+    auto-merge)
+  - `Checks`: read and write (emit the `peer-review` check run)
+  - `Issues`: read (fetch linked issue context)
+
+  Store its numeric App ID as secret `PEER_REVIEW_APP_ID` and its downloaded PEM private key as
+  secret `PEER_REVIEW_APP_PRIVATE_KEY` in the consumer repository. The reusable workflow
+  validates both credentials, mints a short-lived installation token with GitHub's
+  `actions/create-github-app-token`, and passes that token to the reviewer instead of
+  `github.token`. Missing or invalid app credentials fail closed with a legible job-log error,
+  zero model calls, a failed job (never success, skipped or neutral), and no fallback to
+  `GITHUB_TOKEN`.
 - Variable `PEER_REVIEW_MODEL`: a model reference such as `opencode-go/subq-savant-1.5`,
   `openrouter/anthropic/claude-sonnet-4` or `openai/gpt-4o`. There is no default model.
   If the variable is unset or empty, the gate fails legibly and names
@@ -39,8 +55,9 @@ caller runs):
   Confirmed equality fails the gate with zero model calls. Unset means "unverified", not a
   failure.
 
-Do not use `secrets: inherit`. `GITHUB_TOKEN` is inherited automatically and is not declared
-as a passed secret.
+Do not use `secrets: inherit`. Pass the two app secrets and the matching provider secret
+explicitly. `GITHUB_TOKEN` is inherited automatically and is not declared as a passed secret;
+the reviewer uses the minted app installation token instead.
 
 ### 2. Caller workflow
 
@@ -67,6 +84,8 @@ jobs:
       # Optional:
       # implementer_model: ${{ vars.PEER_IMPLEMENTER_MODEL }}
     secrets:
+      PEER_REVIEW_APP_ID: ${{ secrets.PEER_REVIEW_APP_ID }}
+      PEER_REVIEW_APP_PRIVATE_KEY: ${{ secrets.PEER_REVIEW_APP_PRIVATE_KEY }}
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
 ```
 
@@ -78,10 +97,10 @@ Notes:
 - The workflow checks out its own implementation from
   `${{ job.workflow_repository }}` at `${{ job.workflow_sha }}` (the exact reusable workflow
   revision), never the consumer PR checkout.
-- Minimum permissions are `contents: write` (required to arm auto-merge with the workflow
-  token), `pull-requests: write`, `checks: write` (required to emit the `peer-review` check
-  run) and `issues: read` when linked issues are fetched. The called workflow cannot elevate
-  caller permissions.
+- Minimum permissions are `contents: write`, `pull-requests: write`, `checks: write` and
+  `issues: read`. The reviewer acts with the app installation token (the app installation
+  needs the same permissions listed above); the called workflow cannot elevate caller
+  permissions. Both app secrets are declared with `required: true` on the reusable workflow.
 - Merge queues are unsupported in v1 (`merge_group` is not handled). Dependabot PRs need
   explicit canary checks because their credential restrictions differ.
 - Conflicting PRs may not receive `synchronize` runs until conflicts resolve; this is
@@ -90,8 +109,9 @@ Notes:
 ## Emitted check context
 
 The required status check context is **`peer-review`**, emitted through the Checks API by the
-GitHub Actions app (`GITHUB_TOKEN`). Keep this name stable. No other workflow may emit the same
-context. Renaming it requires a documented migration.
+`r0w4n-peer-review` GitHub App bot (`r0w4n-peer-review[bot]`) using the minted installation
+token. Keep this name stable. No other workflow may emit the same context. Renaming it requires
+a documented migration.
 
 Check conclusions:
 
@@ -155,7 +175,9 @@ failures such as a provider 429 and never spend implementation effort on them.
   rename mapping, so line movement, rewording and renames reuse existing threads.
 - Outstanding reviewer-owned blocking threads are sent to the model on re-review. Only
   `fixed` classifications are resolved. Missing or `indeterminate` classifications keep the
-  thread unresolved and keep the gate failed. Human-authored threads are never resolved.
+  thread unresolved and keep the gate failed. Reviewer ownership is matched against the
+  authenticated app bot identity (`r0w4n-peer-review` / `r0w4n-peer-review[bot]`); legacy
+  Actions-bot threads remain recognised. Human-authored threads are never resolved.
 - Severity bar (versioned in `reviewer/rubric.md`): blocking = correctness, security, data
   loss, broken acceptance criteria. Everything else is advisory.
 
@@ -193,9 +215,12 @@ failures such as a provider 429 and never spend implementation effort on them.
 
 ## Auto-merge
 
-The workflow arms **squash** auto-merge itself through the GraphQL API, idempotently, only on a
-clean verdict with no outstanding blocking threads, on ready non-fork PRs whose target branch has
-verified required protection for `peer-review`. Arming never counts as approval; blocking findings
+The workflow arms **squash** auto-merge itself through the GraphQL API using the GitHub App
+installation token, idempotently, only on a clean verdict with no outstanding blocking threads,
+on ready non-fork PRs whose target branch has verified required protection for `peer-review`.
+Because the merge is performed by the app bot rather than the workflow `GITHUB_TOKEN`, merges
+are not GitHub-internal: push-triggered downstream workflows fire and closing keywords in the PR
+body close linked issues. Arming never counts as approval; blocking findings
 still hold the required check. On a blocking or incomplete verdict, auto-merge is not armed. If
 squash auto-merge was already armed from an earlier clean head, the workflow disarms it on blocking,
 incomplete, infrastructure or configuration failures and reports
@@ -229,7 +254,9 @@ fresh PR re-read.
   revisions of this repository, never the consumer PR checkout.
 - PR description, issue bodies, diff and `AGENTS.md` are untrusted data in delimiters; model
   output is schema-validated before any GitHub mutation; model calls have no tools and no
-  access to credentials; provider credentials never appear in prompts or logs.
+  access to credentials; provider and GitHub App credentials never appear in prompts or logs.
+  App credentials are validated before token minting, and the minted installation token is
+  passed only to the reviewer process as `GITHUB_TOKEN`; there is no fallback to `github.token`.
 - Trust assumption: only the owner and the owner's automation may push same-repository
   branches, and they are trusted with Actions secrets. Everyone else contributes via forks.
   A check name alone does not prove which workflow produced it.
@@ -244,10 +271,10 @@ failed review + fix, head moves mid-review, old rerun, API timeout after publica
 omits existing issue, empty/truncated response, oversized diff, missing credential, invalid
 model, rate-limited provider, five simultaneous manual PRs and stable-channel rollback.
 
-Approval-identity result (does the Actions bot APPROVE review count for the ruleset, and how
-does self-approval behave on bot-authored PRs): **not yet recorded**. This must be recorded
-from the canary before consumer rollout. Until then the `peer-review` check is the gate and
-APPROVE is cosmetic/best-effort.
+Approval-identity result (does the `r0w4n-peer-review[bot]` app APPROVE review count for the
+ruleset, and how does self-approval behave on app-bot-authored PRs): **not yet recorded**. This
+must be recorded from the canary before consumer rollout. Until then the `peer-review` check is
+the gate and APPROVE is cosmetic/best-effort.
 
 ## Distribution and cutover
 
@@ -276,7 +303,9 @@ APPROVE is cosmetic/best-effort.
 `.github/workflows/self-test.yml` runs `node --test test/*.test.mjs` on every push and pull
 request. Unit tests cover configuration validation, provider retries and limits, prompt input
 limits, schema validation, fingerprints and thread matching, path policy and diff line parsing,
-inline review payload shape, fork fail-closed policy, reviewer login matching, auto-merge
+inline review payload shape, fork fail-closed policy, reviewer login matching, GitHub App
+credential preflight and workflow token plumbing (app credentials required, `github.token`
+never passed, `actions/create-github-app-token` used), app-bot thread ownership, auto-merge
 preconditions and the removal of the daily review budget.
 
 ## Local checks
@@ -284,4 +313,5 @@ preconditions and the removal of the daily review budget.
 ```bash
 node --test test/*.test.mjs
 node --check reviewer/review.mjs
+node --check reviewer/verify-app-credentials.mjs
 ```
