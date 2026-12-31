@@ -27,14 +27,12 @@ on:
       OPENAI_API_KEY:
         required: false
 
-# The caller must grant at least these permissions. A called workflow cannot elevate them.
-# The reviewer acts with the GitHub App installation token, whose app installation needs
-# contents/pull-requests/checks write and issues read so merges trigger downstream workflows.
+# Only the trusted implementation checkout uses the workflow token. The reviewer acts with
+# the GitHub App installation token, whose app installation needs contents/pull-requests/checks
+# write and issues read so merges trigger downstream workflows. Caller permissions cannot widen
+# the app token and are not needed for review mutations.
 permissions:
-  contents: write
-  pull-requests: write
-  checks: write
-  issues: read
+  contents: read
 
 concurrency:
   group: peer-review-${{ github.repository }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
@@ -60,6 +58,8 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: reviewer-tool
           persist-credentials: false
+      - name: Fail closed on fork pull requests
+        run: node reviewer-tool/reviewer/fork-gate.mjs
       - name: Verify GitHub App credentials
         env:
           PEER_REVIEW_APP_ID: ${{ secrets.PEER_REVIEW_APP_ID }}
@@ -74,4 +74,5 @@ jobs:
       - name: Run peer review
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          PEER_REVIEW_APP_ID: ${{ secrets.PEER_REVIEW_APP_ID }}
         run: node reviewer-tool/reviewer/review.mjs

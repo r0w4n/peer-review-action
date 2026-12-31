@@ -43,6 +43,8 @@ async function runCase({
   modelResponse = null,
   incompleteStream = false,
   protectionVerified = false,
+  protectionIntegrationId = undefined,
+  classicChecks = null,
   disableAutoMergeFails = false,
   mergeBaseFails = false,
   reviewThreads = [],
@@ -149,10 +151,18 @@ async function runCase({
       } else response = { data: {} };
     } else if (url.startsWith('/repos/owner/repo/rules/')) {
       response = protectionVerified
-        ? [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'peer-review' }] } }]
+        ? [{
+            type: 'required_status_checks',
+            parameters: {
+              required_status_checks: [{
+                context: 'peer-review',
+                ...(protectionIntegrationId !== undefined ? { integration_id: protectionIntegrationId } : {}),
+              }],
+            },
+          }]
         : [];
     } else if (url.includes('/protection/required_status_checks')) {
-      response = protectionVerified ? { contexts: ['peer-review'] } : {};
+      response = classicChecks ?? (protectionVerified ? { contexts: ['peer-review'] } : {});
     } else {
       res.writeHead(404);
       res.end(`unexpected ${req.method} ${url}`);
@@ -295,6 +305,70 @@ test('ready_for_review with genuine draft conversion during review is superseded
 
 test('clean verdict arms squash auto-merge when target branch protection is verified', async () => {
   const result = await runCase({ reviewable: true, protectionVerified: true });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'enable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"armed"/);
+});
+
+test('auto-merge is not armed when the required check is pinned to a different app', async () => {
+  const result = await runCase({
+    reviewable: true,
+    protectionVerified: true,
+    protectionIntegrationId: 15368,
+    env: { PEER_REVIEW_APP_ID: '999999' },
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, []);
+  assert.match(result.checks[0].output.text, /"status":"not_armed"/);
+  assert.match(result.checks[0].output.text, /pinned to app id 15368/);
+});
+
+test('auto-merge is armed when the required check is pinned to the reviewer app', async () => {
+  const result = await runCase({
+    reviewable: true,
+    protectionVerified: true,
+    protectionIntegrationId: 999999,
+    env: { PEER_REVIEW_APP_ID: '999999' },
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'enable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"armed"/);
+});
+
+test('classic required check with app_id -1 (any app) counts as verified', async () => {
+  const result = await runCase({
+    reviewable: true,
+    classicChecks: { checks: [{ context: 'peer-review', app_id: -1 }] },
+    env: { PEER_REVIEW_APP_ID: '999999' },
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'enable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"armed"/);
+});
+
+test('classic required check pinned to a different app_id is not verified', async () => {
+  const result = await runCase({
+    reviewable: true,
+    classicChecks: { checks: [{ context: 'peer-review', app_id: 15368 }] },
+    env: { PEER_REVIEW_APP_ID: '999999' },
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, []);
+  assert.match(result.checks[0].output.text, /"status":"not_armed"/);
+  assert.match(result.checks[0].output.text, /pinned to app id 15368/);
+});
+
+test('classic required check pinned to the reviewer app is verified', async () => {
+  const result = await runCase({
+    reviewable: true,
+    classicChecks: { checks: [{ context: 'peer-review', app_id: 999999 }] },
+    env: { PEER_REVIEW_APP_ID: '999999' },
+  });
   assert.equal(result.code, 0, result.output);
   assert.equal(result.checks[0].conclusion, 'success');
   assert.deepEqual(result.autoMergeCalls, [{ type: 'enable', prId: 'PR_10' }]);

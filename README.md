@@ -69,10 +69,7 @@ on:
     types: [opened, ready_for_review, synchronize, reopened, edited]
 
 permissions:
-  contents: write
-  pull-requests: write
-  checks: write
-  issues: read
+  contents: read
 
 jobs:
   peer-review:
@@ -97,10 +94,12 @@ Notes:
 - The workflow checks out its own implementation from
   `${{ job.workflow_repository }}` at `${{ job.workflow_sha }}` (the exact reusable workflow
   revision), never the consumer PR checkout.
-- Minimum permissions are `contents: write`, `pull-requests: write`, `checks: write` and
-  `issues: read`. The reviewer acts with the app installation token (the app installation
-  needs the same permissions listed above); the called workflow cannot elevate caller
-  permissions. Both app secrets are declared with `required: true` on the reusable workflow.
+- Minimum workflow `GITHUB_TOKEN` permission is `contents: read` for the trusted
+  implementation checkout. The reviewer acts with the GitHub App installation token, which is
+  independent of the workflow token; the app installation needs `Contents`: read/write,
+  `Pull requests`: read/write, `Checks`: read/write and `Issues`: read. The called workflow
+  cannot elevate caller permissions. Both app secrets are declared with `required: true` on
+  the reusable workflow.
 - Merge queues are unsupported in v1 (`merge_group` is not handled). Dependabot PRs need
   explicit canary checks because their credential restrictions differ.
 - Conflicting PRs may not receive `synchronize` runs until conflicts resolve; this is
@@ -138,6 +137,14 @@ failures such as a provider 429 and never spend implementation effort on them.
 - Make `peer-review` a required status check on protected branches (ruleset or classic
   protection). Auto-merge is armed only when this protection is verified through the
   `rules/branches/{branch}` rules endpoint or classic required-status-checks endpoint.
+  The check is emitted by the `r0w4n-peer-review` app, so a ruleset/classic requirement that
+  pins the check source (`integration_id` / `app_id`) must pin it to that app's numeric ID,
+  not the GitHub Actions app (`15368`); an unpinned source and classic `app_id: -1` (any app)
+  are also accepted. A requirement pinned to another app is not treated as verified and
+  auto-merge is not armed. Reading
+  classic-only branch protection may require `Administration`: read, which the documented
+  app permissions do not include; prefer a ruleset or grant that read permission explicitly
+  for classic-only consumers.
 - Require owner review via rulesets / CODEOWNERS. The reviewer never grants owner approval.
 - Protected paths are `.github/**`, `rulesets/**` and `*.ruleset.json|yaml` (including the
   caller workflow under `.github/workflows/**`). Their changes are reviewed normally:
@@ -217,8 +224,9 @@ failures such as a provider 429 and never spend implementation effort on them.
 
 The workflow arms **squash** auto-merge itself through the GraphQL API using the GitHub App
 installation token, idempotently, only on a clean verdict with no outstanding blocking threads,
-on ready non-fork PRs whose target branch has verified required protection for `peer-review`.
-Because the merge is performed by the app bot rather than the workflow `GITHUB_TOKEN`, merges
+on ready non-fork PRs whose target branch has verified required protection for `peer-review`
+(including a matching app source pin when one is configured). Because the merge is performed
+by the app bot rather than the workflow `GITHUB_TOKEN`, merges
 are not GitHub-internal: push-triggered downstream workflows fire and closing keywords in the PR
 body close linked issues. Arming never counts as approval; blocking findings
 still hold the required check. On a blocking or incomplete verdict, auto-merge is not armed. If
@@ -241,9 +249,11 @@ fresh PR re-read.
 ## Fork and protected-path exceptions
 
 - **Fork PRs**: explicit trusted manual exception in v1. The workflow uses API data only,
-  never checks out or executes PR code and never arms auto-merge. The check fails closed with
-  a legible "manual review required" message, because `neutral` and `skipped` would satisfy
-  a required check. An owner must review and approve manually.
+  never checks out or executes PR code and never arms auto-merge. Because GitHub withholds
+  repository secrets from fork `pull_request` runs, a fork gate fails the job closed with a
+  legible "manual review required" message before app credential validation, token minting or
+  any model call; this is still a failed job, never success, skipped or neutral. An owner
+  must review and approve manually.
 - **Protected paths**: reviewed normally. A clean review may satisfy the `peer-review` check
   but never APPROVEs. Owner approval is left to GitHub-native rulesets/CODEOWNERS (or the
   documented owner bypass); the reviewer does not add a blocking thread or track the exemption.
@@ -303,10 +313,11 @@ the gate and APPROVE is cosmetic/best-effort.
 `.github/workflows/self-test.yml` runs `node --test test/*.test.mjs` on every push and pull
 request. Unit tests cover configuration validation, provider retries and limits, prompt input
 limits, schema validation, fingerprints and thread matching, path policy and diff line parsing,
-inline review payload shape, fork fail-closed policy, reviewer login matching, GitHub App
-credential preflight and workflow token plumbing (app credentials required, `github.token`
-never passed, `actions/create-github-app-token` used), app-bot thread ownership, auto-merge
-preconditions and the removal of the daily review budget.
+inline review payload shape, fork fail-closed gate and policy, reviewer login matching,
+GitHub App credential preflight and workflow token plumbing (app credentials required,
+`github.token` never passed, `actions/create-github-app-token` used), app-bot thread ownership,
+required-check app source binding, auto-merge preconditions and the removal of the daily review
+budget.
 
 ## Local checks
 
@@ -314,4 +325,5 @@ preconditions and the removal of the daily review budget.
 node --test test/*.test.mjs
 node --check reviewer/review.mjs
 node --check reviewer/verify-app-credentials.mjs
+node --check reviewer/fork-gate.mjs
 ```

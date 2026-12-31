@@ -29,12 +29,19 @@ if (!privateKey.trim()) {
       'There is no default app and no fallback to GITHUB_TOKEN.',
   );
 }
+let key;
 try {
-  crypto.createPrivateKey(privateKey);
+  key = crypto.createPrivateKey(privateKey);
 } catch (error) {
   fail(
     `Invalid secret PEER_REVIEW_APP_PRIVATE_KEY: ${error.message}. ` +
       'Use the GitHub App private key PEM exactly as downloaded. There is no fallback to GITHUB_TOKEN.',
+  );
+}
+if (key.asymmetricKeyType !== 'rsa') {
+  fail(
+    `Invalid secret PEER_REVIEW_APP_PRIVATE_KEY: expected an RSA private key, got ${key.asymmetricKeyType ?? 'unknown'}. ` +
+      'Use the GitHub App RSA private key PEM exactly as downloaded. There is no fallback to GITHUB_TOKEN.',
   );
 }
 
