@@ -6,6 +6,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { LIMITS } from '../reviewer/lib/provider.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const headSha = 'a'.repeat(40);
@@ -38,6 +39,7 @@ async function runCase({
   existingReviewVerdict = 'clean',
   findings = [],
   modelResponse = null,
+  incompleteStream = false,
   protectionVerified = false,
   disableAutoMergeFails = false,
   mergeBaseFails = false,
@@ -103,18 +105,20 @@ async function runCase({
       }] : [];
     } else if (url === '/chat/completions') {
       providerCalls.push(body);
+      const content = modelResponse ?? JSON.stringify({
+        summary: 'Reviewed the changed file.',
+        findings,
+        coverage: [{ file: 'src/a.js', status: 'reviewed' }],
+        outstanding: [],
+      });
+      if (incompleteStream) {
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.end(`data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: null }] })}\n\n`);
+        return;
+      }
       response = {
         choices: [{
-          message: {
-            content:
-              modelResponse ??
-              JSON.stringify({
-                summary: 'Reviewed the changed file.',
-                findings,
-                coverage: [{ file: 'src/a.js', status: 'reviewed' }],
-                outstanding: [],
-              }),
-          },
+          message: { content },
           finish_reason: 'stop',
         }],
       };
@@ -374,6 +378,20 @@ test('incomplete review disarms squash auto-merge armed from an earlier clean he
   assert.match(result.checks[0].output.text, /category: incomplete/);
   assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
   assert.match(result.checks[0].output.text, /"status":"disarmed"/);
+});
+
+test('valid review JSON on an unfinished stream cannot satisfy the gate', async () => {
+  const result = await runCase({
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+    reviewable: true,
+    protectionVerified: true,
+    incompleteStream: true,
+  });
+  assertGateClosed(result, 1);
+  assert.equal(result.providerCalls.length, LIMITS.maxAttempts);
+  assert.match(result.checks[0].output.text, /category: infrastructure/);
+  assert.match(result.checks[0].output.summary, /finish_reason/);
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
 });
 
 test('reused blocking review disarms squash auto-merge armed from an earlier clean head', async () => {
