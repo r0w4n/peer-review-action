@@ -69,6 +69,7 @@ function buildRequestBody({ modelId, messages }) {
   };
 }
 
+class ProviderStreamError extends Error {}
 
 // Providers cancel long non-streaming requests (OpenCode Go: HTTP 499 after
 // ~5 minutes). Stream the completion and reassemble it into the same shape
@@ -83,29 +84,57 @@ async function readStreamedCompletion(response) {
   let content = '';
   let finishReason = null;
   let usage = null;
+  let done = false;
   const consume = (line) => {
     if (!line.startsWith('data:')) return;
     const data = line.slice(5).trim();
-    if (!data || data === '[DONE]') return;
+    if (!data) return;
+    if (data === '[DONE]') {
+      done = true;
+      return;
+    }
     let chunk;
-    try { chunk = JSON.parse(data); } catch { return; }
+    try {
+      chunk = JSON.parse(data);
+    } catch {
+      throw new ProviderStreamError('Provider stream contained invalid JSON.');
+    }
+    if (!chunk || typeof chunk !== 'object' || Array.isArray(chunk)) {
+      throw new ProviderStreamError('Provider stream contained a chunk that was not a JSON object.');
+    }
+    if (chunk.error != null) {
+      const detail = typeof chunk.error === 'string' ? chunk.error : chunk.error.message;
+      throw new ProviderStreamError(
+        typeof detail === 'string' && detail.trim()
+          ? `Provider reported an error in the stream: ${detail}`
+          : 'Provider reported an error in the stream.',
+      );
+    }
     if (chunk.usage) usage = chunk.usage;
     const choice = chunk.choices?.[0];
     if (!choice) return;
     const delta = choice.delta ?? choice.message ?? {};
     content += extractContent(delta);
-    if (choice.finish_reason) finishReason = choice.finish_reason;
+    if (typeof choice.finish_reason === 'string' && choice.finish_reason.trim()) {
+      finishReason = choice.finish_reason;
+    }
   };
   for await (const bytes of response.body) {
     buffer += decoder.decode(bytes, { stream: true });
     let index;
-    while ((index = buffer.indexOf('\n')) >= 0) {
+    while (!done && (index = buffer.indexOf('\n')) >= 0) {
       consume(buffer.slice(0, index).trim());
       buffer = buffer.slice(index + 1);
     }
+    if (done) break;
   }
-  buffer += decoder.decode();
-  if (buffer.trim()) consume(buffer.trim());
+  if (!done) {
+    buffer += decoder.decode();
+    if (buffer.trim()) consume(buffer.trim());
+  }
+  if (finishReason === null) {
+    throw new ProviderStreamError('Provider stream ended without a terminal finish_reason.');
+  }
   return JSON.stringify({
     choices: [{ message: { content }, finish_reason: finishReason }],
     usage,
@@ -169,6 +198,7 @@ export async function callProvider({
 
     attemptsMade = attempt;
     let response;
+    let text;
     try {
       response = await fetchImpl(`${config.baseUrl}/chat/completions`, {
         method: 'POST',
@@ -176,33 +206,22 @@ export async function callProvider({
         body: JSON.stringify(buildRequestBody({ modelId, messages })),
         signal: AbortSignal.timeout(Math.min(LIMITS.requestTimeoutMs, remaining)),
       });
-    } catch (error) {
-      const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError';
-      lastFailure = {
-        ok: false,
-        kind: isTimeout ? 'timeout' : 'network',
-        infrastructure: true,
-        message: isTimeout
-          ? `Provider request timed out after ${Math.round((Date.now() - startedAt) / 1000)} second(s).`
-          : `Provider request failed: ${error?.message ?? 'network error'}`,
-      };
-      if (attempt < LIMITS.maxAttempts && deadline - Date.now() > 0) {
-        await sleepImpl(Math.min(1000 * attempt, Math.max(0, deadline - Date.now())));
-        continue;
-      }
-      break;
-    }
-
-    let text;
-    try {
       text = response.ok ? await readStreamedCompletion(response) : await response.text();
     } catch (error) {
-      lastFailure = {
-        ok: false,
-        kind: 'network',
-        infrastructure: true,
-        message: `Provider response body could not be read: ${error?.message ?? 'network error'}`,
-      };
+      if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+        lastFailure = {
+          kind: 'timeout',
+          message: `Provider request timed out after ${Math.round((Date.now() - startedAt) / 1000)} second(s).`,
+        };
+      } else if (error instanceof ProviderStreamError) {
+        lastFailure = {
+          kind: 'stream',
+          message: error.message.replaceAll(apiKey, '[redacted]').replace(/\s+/g, ' ').slice(0, 300),
+        };
+      } else {
+        const context = response ? 'Provider response body could not be read' : 'Provider request failed';
+        lastFailure = { kind: 'network', message: `${context}: ${error?.message ?? 'network error'}` };
+      }
       if (attempt < LIMITS.maxAttempts && deadline - Date.now() > 0) {
         await sleepImpl(Math.min(1000 * attempt, Math.max(0, deadline - Date.now())));
         continue;

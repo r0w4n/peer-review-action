@@ -12,6 +12,24 @@ function response(status, body, headers = {}) {
   };
 }
 
+function streamResponse(body) {
+  return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+}
+
+function interruptedStream(error) {
+  let sent = false;
+  return streamResponse(new ReadableStream({
+    pull(controller) {
+      if (sent) {
+        controller.error(error);
+      } else {
+        controller.enqueue(Buffer.from('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'));
+        sent = true;
+      }
+    },
+  }));
+}
+
 const successBody = {
   choices: [{ message: { content: '{"summary":"ok"}' }, finish_reason: 'stop' }],
   usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
@@ -56,27 +74,31 @@ test('stops after max attempts on repeated 5xx and reports infrastructure failur
   assert.equal(calls, LIMITS.maxAttempts);
 });
 
-test('response body read failure is retried as a network error', async () => {
+test('mid-stream read failure is retried and discards partial content', async () => {
   let calls = 0;
   const fetchImpl = async () => {
     calls += 1;
-    if (calls === 1) {
-      return {
-        ok: true,
-        status: 200,
-        headers: new Headers(),
-        text: async () => {
-          throw new Error('socket hang up');
-        },
-      };
-    }
-    return response(200, successBody);
+    if (calls === 1) return interruptedStream(new Error('socket hang up'));
+    return streamResponse(`data: ${JSON.stringify(successBody)}\n\n`);
   };
   const result = await callProvider({ ...baseArgs(), fetchImpl });
   assert.equal(result.ok, true);
+  assert.equal(result.text, '{"summary":"ok"}');
   assert.equal(result.attempts, 2);
   assert.equal(result.retries, 1);
   assert.equal(calls, 2);
+});
+
+test('classifies a mid-stream abort as a timeout after bounded retries', async () => {
+  const result = await callProvider({
+    ...baseArgs(),
+    fetchImpl: async () => interruptedStream(new DOMException('The operation was aborted', 'AbortError')),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.infrastructure, true);
+  assert.equal(result.kind, 'timeout');
+  assert.match(result.message, /timed out/);
+  assert.equal(result.attempts, LIMITS.maxAttempts);
 });
 
 test('does not retry non-transient 400 errors', async () => {
@@ -147,22 +169,83 @@ test('deriveSessionId is stable and estimateCostUsd is null for unknown models',
   assert.equal(estimateCostUsd('subq-savant-1.5', { input_tokens: 1, output_tokens: 1 }), null);
 });
 
-test('streams the completion and reassembles content, finish reason and usage', async () => {
+test('streams the completion and reassembles chunk-split UTF-8, CRLF, finish reason and usage', async () => {
   const sse = [
-    'data: {"choices":[{"delta":{"content":"{\\"summ"},"finish_reason":null}]}\n\n',
-    'data: {"choices":[{"delta":{"content":"ary\\":\\"ok\\"}"},"finish_reason":"stop"}]}\n\n',
-    'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}\n\n',
-    'data: [DONE]\n\n',
+    'data: {"choices":[{"delta":{"content":"{\\"summ"},"finish_reason":null}]}\r\n\r\n',
+    'data: {"choices":[{"delta":{"content":"ary\\":\\"café\\"}"},"finish_reason":"stop"}]}\r\n\r\n',
+    'data: {"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}\r\n\r\n',
+    'data: [DONE]\r\n\r\n',
   ].join('');
+  const bytes = Buffer.from(sse);
+  const split = bytes.indexOf('é') + 1;
   let sentBody;
-  const fetchImpl = async (url, init) => {
+  const fetchImpl = async (_url, init) => {
     sentBody = JSON.parse(init.body);
-    return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    return streamResponse(new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes.subarray(0, split));
+        controller.enqueue(bytes.subarray(split));
+        controller.close();
+      },
+    }));
   };
   const result = await callProvider({ ...baseArgs(), fetchImpl });
   assert.equal(sentBody.stream, true);
+  assert.deepEqual(sentBody.stream_options, { include_usage: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.text, '{"summary":"café"}');
+  assert.equal(result.finishReason, 'stop');
+  assert.deepEqual(result.usage, { input_tokens: 100, output_tokens: 20, total_tokens: 120 });
+  assert.equal(result.estimatedCostUsd, 0.00045);
+});
+
+test('reads a non-SSE JSON response with a real response body', async () => {
+  const result = await callProvider({
+    ...baseArgs(),
+    fetchImpl: async () => new Response(JSON.stringify(successBody), {
+      headers: { 'content-type': 'application/json' },
+    }),
+  });
   assert.equal(result.ok, true);
   assert.equal(result.text, '{"summary":"ok"}');
   assert.equal(result.finishReason, 'stop');
-  assert.deepEqual(result.usage, { input_tokens: 100, output_tokens: 20, total_tokens: 120 });
+});
+
+test('malformed JSON in an SSE chunk fails even if a clean completion follows', async () => {
+  const result = await callProvider({
+    ...baseArgs(),
+    fetchImpl: async () => streamResponse(`data: {broken}\n\ndata: ${JSON.stringify(successBody)}\n\ndata: [DONE]\n\n`),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.infrastructure, true);
+  assert.match(result.message, /stream.*invalid JSON/i);
+  assert.equal(result.attempts, LIMITS.maxAttempts);
+});
+
+test('in-stream provider errors surface the provider message and are retried', async () => {
+  const args = baseArgs();
+  const error = { error: { message: `upstream unavailable (${args.apiKey})` } };
+  const result = await callProvider({
+    ...args,
+    fetchImpl: async () => streamResponse(
+      `data: ${JSON.stringify(successBody)}\n\ndata: ${JSON.stringify(error)}\n\ndata: [DONE]\n\n`,
+    ),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.infrastructure, true);
+  assert.match(result.message, /upstream unavailable \(\[redacted\]\)/);
+  assert.equal(result.attempts, LIMITS.maxAttempts);
+});
+
+test('a stream must include its finish reason before the DONE marker', async () => {
+  const result = await callProvider({
+    ...baseArgs(),
+    fetchImpl: async () => streamResponse(
+      `data: {"choices":[{"delta":{"content":"{}"}}]}\n\ndata: [DONE]\n\ndata: ${JSON.stringify(successBody)}\n\n`,
+    ),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.infrastructure, true);
+  assert.match(result.message, /finish_reason/);
+  assert.equal(result.attempts, LIMITS.maxAttempts);
 });
