@@ -1,10 +1,18 @@
 // Pure policy decisions for gate semantics, fork exceptions and auto-merge eligibility.
 
+function normalizeLogin(login) {
+  if (typeof login !== 'string') return '';
+  return login.trim().toLowerCase().replace(/\[bot\]$/, '');
+}
+
 export function isReviewerLogin(login, viewerLogin) {
-  if (typeof login !== 'string' || login === '') return false;
-  if (viewerLogin && login === viewerLogin) return true;
-  // REST reports the Actions bot as github-actions[bot]; GraphQL omits the [bot] suffix.
-  return login === 'github-actions' || login === 'github-actions[bot]';
+  const author = normalizeLogin(login);
+  if (!author) return false;
+  const viewer = normalizeLogin(viewerLogin);
+  if (viewer && author === viewer) return true;
+  // REST reports bot logins with a [bot] suffix while GraphQL may omit it, so
+  // compare the bare slug. Keep the Actions bot accepted for legacy threads.
+  return author === 'github-actions';
 }
 
 export function forkManualExceptionOutcome() {

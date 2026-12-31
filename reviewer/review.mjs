@@ -145,40 +145,68 @@ async function loadOutstandingBlockingThreads(gh, owner, repo, number, viewerLog
     .map((thread) => ({ ...thread, status: 'indeterminate' }));
 }
 
-async function verifyRequiredProtection(gh, owner, repo, branch) {
+function matchRequiredCheck(item, reviewerAppId) {
+  const context = typeof item === 'string' ? item : item?.context;
+  if (context !== CHECK_NAME) return { relevant: false };
+  if (typeof item === 'string') return { relevant: true, ok: true };
+  const source = item.integration_id ?? item.app_id;
+  // Classic branch protection uses app_id -1 to mean any app may satisfy the check.
+  if (source === undefined || source === null || source === '' || String(source) === '-1') {
+    return { relevant: true, ok: true };
+  }
+  if (reviewerAppId && String(source) === String(reviewerAppId)) return { relevant: true, ok: true };
+  return {
+    relevant: true,
+    ok: false,
+    reason: reviewerAppId
+      ? `required check "${CHECK_NAME}" is pinned to app id ${source}, not the reviewer app; re-bind the required check to the reviewer app or remove the source pin`
+      : `required check "${CHECK_NAME}" is pinned to app id ${source}, but PEER_REVIEW_APP_ID is unavailable to verify the reviewer app source`,
+  };
+}
+
+async function verifyRequiredProtection(gh, owner, repo, branch, reviewerAppId) {
+  let matched = false;
+  let mismatchReason = null;
+  const check = (item) => {
+    const match = matchRequiredCheck(item, reviewerAppId);
+    if (!match.relevant) return;
+    if (match.ok) matched = true;
+    else mismatchReason = match.reason;
+  };
   const rules = await gh.getAppliedRules(owner, repo, branch);
   if (Array.isArray(rules)) {
     for (const rule of rules) {
       if (rule?.type !== 'required_status_checks') continue;
       const required = rule?.parameters?.required_status_checks ?? [];
-      for (const item of required) {
-        const context = typeof item === 'string' ? item : item?.context;
-        if (context === CHECK_NAME) return true;
-      }
+      for (const item of required) check(item);
     }
   }
   const classic = await gh.getRequiredStatusChecks(owner, repo, branch);
   if (classic && typeof classic === 'object') {
-    const contexts = [
-      ...(Array.isArray(classic.contexts) ? classic.contexts : []),
-      ...(Array.isArray(classic.checks) ? classic.checks.map((item) => item?.context) : []),
-    ];
-    if (contexts.includes(CHECK_NAME)) return true;
+    for (const item of Array.isArray(classic.contexts) ? classic.contexts : []) check(item);
+    for (const item of Array.isArray(classic.checks) ? classic.checks : []) check(item);
   }
-  return false;
+  if (mismatchReason) return { verified: false, reason: mismatchReason };
+  return { verified: matched, reason: null };
 }
 
-async function armAutoMerge({ gh, owner, repo, pr }) {
+async function armAutoMerge({ gh, owner, repo, pr, reviewerAppId }) {
   const preconditions = evaluateAutoMergePreconditions(pr);
   if (!preconditions.ok) return preconditions;
   const branch = pr.base?.ref;
-  let verified = false;
+  let protectionResult;
   try {
-    verified = await verifyRequiredProtection(gh, owner, repo, branch);
+    protectionResult = await verifyRequiredProtection(gh, owner, repo, branch, reviewerAppId);
   } catch (error) {
     return { armed: false, status: 'not_armed', reason: `could not verify required protections: ${error.message}` };
   }
-  const protection = evaluateRequiredProtection({ baseBranch: branch, protectionVerified: verified });
+  if (!protectionResult.verified && protectionResult.reason) {
+    return { armed: false, status: 'not_armed', reason: protectionResult.reason };
+  }
+  const protection = evaluateRequiredProtection({
+    baseBranch: branch,
+    protectionVerified: protectionResult.verified,
+  });
   if (!protection.ok) return protection;
   try {
     await gh.enableAutoMerge(pr.node_id);
@@ -192,8 +220,8 @@ async function armAutoMerge({ gh, owner, repo, pr }) {
   }
 }
 
-async function settleAutoMerge({ gh, owner, repo, pr, allowed, reason }) {
-  if (allowed) return armAutoMerge({ gh, owner, repo, pr });
+async function settleAutoMerge({ gh, owner, repo, pr, allowed, reason, reviewerAppId }) {
+  if (allowed) return armAutoMerge({ gh, owner, repo, pr, reviewerAppId });
   const method = String(pr?.auto_merge?.merge_method ?? '').toUpperCase();
   if (pr?.auto_merge && method === 'SQUASH') {
     if (!pr.node_id) {
@@ -228,7 +256,10 @@ async function run() {
   log(`Starting peer review: event=${process.env.GITHUB_EVENT_NAME ?? '?'} repo=${process.env.GITHUB_REPOSITORY ?? '?'} model=${process.env.REVIEW_MODEL ?? '(unset)'}`);
   const token = (process.env.GITHUB_TOKEN ?? '').trim();
   if (!token) {
-    fail('GITHUB_TOKEN is not available. The caller must let GitHub pass the automatic token. Zero model calls made.');
+    fail(
+      'GITHUB_TOKEN is not available. The reusable workflow must mint and pass the GitHub App installation token. ' +
+        'There is no fallback to the workflow token. Zero model calls made.',
+    );
     return 1;
   }
   const [owner, repo] = String(process.env.GITHUB_REPOSITORY ?? '').split('/');
@@ -249,6 +280,7 @@ async function run() {
   }
   const readyForReview = event.action === 'ready_for_review';
   const number = eventPr.number;
+  const reviewerAppId = String(process.env.PEER_REVIEW_APP_ID ?? '').trim();
   const gh = new GitHub({ token });
 
   let pr = eventPr;
@@ -293,6 +325,7 @@ async function run() {
           pr: candidate,
           allowed: false,
           reason: `review outcome is ${category}; auto-merge is armed only on a clean verdict`,
+          reviewerAppId,
         });
       }
     }
@@ -302,8 +335,8 @@ async function run() {
     const updated = await checks.complete(conclusion, title, summary, text);
     if (!updated) {
       fail(
-        `Could not emit required check "${CHECK_NAME}". Check that the caller grants "checks: write" ` +
-          'and "pull-requests: write" permissions.',
+        `Could not emit required check "${CHECK_NAME}". Check that the reviewer GitHub App installation grants ` +
+          '"checks: write" and "pull-requests: write" permissions and that the installation token is valid.',
       );
       return 1;
     }
@@ -401,6 +434,7 @@ async function run() {
       extra: { root_cause: 'viewer login unavailable', head_sha: headSha, base_branch: baseBranch },
     });
   }
+  log(`Reviewer identity: ${viewerLogin}`);
   const reviews = await gh.listReviews(owner, repo, number);
 
   // Identity: repository, PR number, head SHA, target branch, effective merge-base SHA.
@@ -470,6 +504,7 @@ async function run() {
       pr,
       allowed: autoMergeDecision.ok,
       reason: autoMergeDecision.reason,
+      reviewerAppId,
     });
     if (clean && outstanding.length > 0) {
       return finish({
@@ -918,8 +953,7 @@ async function run() {
   const canApprove = verdict === 'clean' && protectedPaths.length === 0;
   const shouldAttemptApprove =
     canApprove &&
-    !(current.user?.login && viewerLogin && current.user.login === viewerLogin) &&
-    current.user?.login !== 'github-actions[bot]';
+    !(current.user?.login && isReviewerLogin(current.user.login, viewerLogin));
   const reviewPayload = {
     commit_id: headSha,
     body: reviewBody,
@@ -1004,6 +1038,7 @@ async function run() {
     pr: current,
     allowed: autoMergeDecision.ok,
     reason: autoMergeDecision.reason,
+    reviewerAppId,
   });
 
   const reviewUrl = publishedReview?.html_url ?? null;

@@ -37,10 +37,14 @@ async function runCase({
   reviewable = false,
   existingReview = false,
   existingReviewVerdict = 'clean',
+  existingReviewUser = { login: 'github-actions[bot]', type: 'Bot' },
+  viewerLogin = 'github-actions',
   findings = [],
   modelResponse = null,
   incompleteStream = false,
   protectionVerified = false,
+  protectionIntegrationId = undefined,
+  classicChecks = null,
   disableAutoMergeFails = false,
   mergeBaseFails = false,
   reviewThreads = [],
@@ -52,6 +56,8 @@ async function runCase({
   const reviews = [];
   const providerCalls = [];
   const autoMergeCalls = [];
+  const resolveCalls = [];
+  const authHeaders = [];
   let pullReads = 0;
   const server = http.createServer(async (req, res) => {
     const chunks = [];
@@ -59,6 +65,7 @@ async function runCase({
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : null;
     let response;
     const url = req.url;
+    if (req.headers.authorization && url !== '/chat/completions') authHeaders.push(req.headers.authorization);
     if (url === '/repos/owner/repo/pulls/10') {
       pullReads += 1;
       if (prFetchFails) {
@@ -99,7 +106,7 @@ async function runCase({
       } else response = existingReview ? [{
         commit_id: headSha,
         state: 'COMMENTED',
-        user: { login: 'github-actions[bot]', type: 'Bot' },
+        user: existingReviewUser,
         body: `<!-- peer-review-action:v1 -->\n<!-- peer-review-base: main -->\n<!-- peer-review-head: ${headSha} -->\n<!-- peer-review-merge-base: ${baseSha} -->\n<!-- peer-review-verdict: ${existingReviewVerdict} -->`,
         html_url: 'https://example.test/review/existing',
       }] : [];
@@ -127,7 +134,7 @@ async function runCase({
       res.end('not found');
       return;
     } else if (url === '/graphql') {
-      if (body.query.includes('viewer { login }')) response = { data: { viewer: { login: 'github-actions' } } };
+      if (body.query.includes('viewer { login }')) response = { data: { viewer: { login: viewerLogin } } };
       else if (body.query.includes('reviewThreads(')) {
         response = { data: { repository: { pullRequest: { reviewThreads: { nodes: reviewThreads, pageInfo: { hasNextPage: false } } } } } };
       } else if (body.query.includes('enablePullRequestAutoMerge')) {
@@ -138,13 +145,24 @@ async function runCase({
         response = disableAutoMergeFails
           ? { errors: [{ message: 'forbidden' }] }
           : { data: { disablePullRequestAutoMerge: { pullRequest: { autoMergeRequest: null } } } };
+      } else if (body.query.includes('resolveReviewThread')) {
+        resolveCalls.push(body.variables?.threadId);
+        response = { data: { resolveReviewThread: { thread: { id: body.variables?.threadId, isResolved: true } } } };
       } else response = { data: {} };
     } else if (url.startsWith('/repos/owner/repo/rules/')) {
       response = protectionVerified
-        ? [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'peer-review' }] } }]
+        ? [{
+            type: 'required_status_checks',
+            parameters: {
+              required_status_checks: [{
+                context: 'peer-review',
+                ...(protectionIntegrationId !== undefined ? { integration_id: protectionIntegrationId } : {}),
+              }],
+            },
+          }]
         : [];
     } else if (url.includes('/protection/required_status_checks')) {
-      response = protectionVerified ? { contexts: ['peer-review'] } : {};
+      response = classicChecks ?? (protectionVerified ? { contexts: ['peer-review'] } : {});
     } else {
       res.writeHead(404);
       res.end(`unexpected ${req.method} ${url}`);
@@ -176,7 +194,7 @@ async function runCase({
       child.on('error', reject);
       child.on('close', resolve);
     });
-    return { code, checks, reviews, providerCalls, autoMergeCalls, pullReads, output };
+    return { code, checks, reviews, providerCalls, autoMergeCalls, resolveCalls, authHeaders, pullReads, output };
   } finally {
     server.close();
     fs.rmSync(temp, { recursive: true, force: true });
@@ -287,6 +305,70 @@ test('ready_for_review with genuine draft conversion during review is superseded
 
 test('clean verdict arms squash auto-merge when target branch protection is verified', async () => {
   const result = await runCase({ reviewable: true, protectionVerified: true });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'enable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"armed"/);
+});
+
+test('auto-merge is not armed when the required check is pinned to a different app', async () => {
+  const result = await runCase({
+    reviewable: true,
+    protectionVerified: true,
+    protectionIntegrationId: 15368,
+    env: { PEER_REVIEW_APP_ID: '999999' },
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, []);
+  assert.match(result.checks[0].output.text, /"status":"not_armed"/);
+  assert.match(result.checks[0].output.text, /pinned to app id 15368/);
+});
+
+test('auto-merge is armed when the required check is pinned to the reviewer app', async () => {
+  const result = await runCase({
+    reviewable: true,
+    protectionVerified: true,
+    protectionIntegrationId: 999999,
+    env: { PEER_REVIEW_APP_ID: '999999' },
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'enable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"armed"/);
+});
+
+test('classic required check with app_id -1 (any app) counts as verified', async () => {
+  const result = await runCase({
+    reviewable: true,
+    classicChecks: { checks: [{ context: 'peer-review', app_id: -1 }] },
+    env: { PEER_REVIEW_APP_ID: '999999' },
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'enable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"armed"/);
+});
+
+test('classic required check pinned to a different app_id is not verified', async () => {
+  const result = await runCase({
+    reviewable: true,
+    classicChecks: { checks: [{ context: 'peer-review', app_id: 15368 }] },
+    env: { PEER_REVIEW_APP_ID: '999999' },
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, []);
+  assert.match(result.checks[0].output.text, /"status":"not_armed"/);
+  assert.match(result.checks[0].output.text, /pinned to app id 15368/);
+});
+
+test('classic required check pinned to the reviewer app is verified', async () => {
+  const result = await runCase({
+    reviewable: true,
+    classicChecks: { checks: [{ context: 'peer-review', app_id: 999999 }] },
+    env: { PEER_REVIEW_APP_ID: '999999' },
+  });
   assert.equal(result.code, 0, result.output);
   assert.equal(result.checks[0].conclusion, 'success');
   assert.deepEqual(result.autoMergeCalls, [{ type: 'enable', prId: 'PR_10' }]);
@@ -465,4 +547,129 @@ test('non-squash armed auto-merge is left unchanged and reported as not armed', 
   assert.match(result.checks[0].output.text, /"status":"not_armed"/);
   assert.match(result.checks[0].output.text, /not replacing an existing merge method/);
   assert.match(result.checks[0].output.text, /MERGE/);
+});
+
+test('runner sends the GitHub App installation token on every API request', async () => {
+  const result = await runCase({
+    env: { GITHUB_TOKEN: 'ghs_test_app_installation_token' },
+    reviewable: true,
+    protectionVerified: true,
+    viewerLogin: 'r0w4n-peer-review[bot]',
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.ok(result.authHeaders.length > 0);
+  for (const header of result.authHeaders) {
+    assert.equal(header, 'Bearer ghs_test_app_installation_token');
+  }
+});
+
+test('reviewer recognises its own GitHub App bot threads under the new identity', async () => {
+  const result = await runCase({
+    action: 'edited',
+    reviewable: true,
+    existingReview: true,
+    viewerLogin: 'r0w4n-peer-review[bot]',
+    existingReviewUser: { login: 'r0w4n-peer-review[bot]', type: 'Bot' },
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+    reviewThreads: [{
+      id: 'T1',
+      isResolved: false,
+      path: 'src/a.js',
+      line: 1,
+      comments: {
+        nodes: [{
+          id: 'C1',
+          body:
+            '<!-- peer-review-action:v1 -->\n' +
+            '<!-- peer-review-fingerprint: deadbeefdeadbeef -->\n' +
+            '<!-- peer-review-severity: blocking -->\n' +
+            '**Blocking: Bug**\n\nFix the bug.',
+          author: { __typename: 'Bot', login: 'r0w4n-peer-review' },
+        }],
+      },
+    }],
+  });
+  assert.equal(result.code, 1, result.output);
+  assert.equal(result.checks[0].conclusion, 'failure');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"disarmed"/);
+  assert.match(result.checks[0].output.text, /deadbeefdeadbeef/);
+});
+
+test('human-authored thread with the reviewer marker is never treated as reviewer-owned', async () => {
+  const result = await runCase({
+    action: 'edited',
+    reviewable: true,
+    existingReview: true,
+    protectionVerified: true,
+    viewerLogin: 'r0w4n-peer-review[bot]',
+    existingReviewUser: { login: 'r0w4n-peer-review[bot]', type: 'Bot' },
+    reviewThreads: [{
+      id: 'T1',
+      isResolved: false,
+      path: 'src/a.js',
+      line: 1,
+      comments: {
+        nodes: [{
+          id: 'C1',
+          body:
+            '<!-- peer-review-action:v1 -->\n' +
+            '<!-- peer-review-fingerprint: deadbeefdeadbeef -->\n' +
+            '<!-- peer-review-severity: blocking -->\n' +
+            '**Blocking: Bug**\n\nHuman follow-up.',
+          author: { __typename: 'User', login: 'alice' },
+        }],
+      },
+    }],
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'enable', prId: 'PR_10' }]);
+  assert.deepEqual(result.resolveCalls, []);
+});
+
+test('reviewer resolves verified-fixed GitHub App bot threads under the new identity', async () => {
+  const result = await runCase({
+    reviewable: true,
+    viewerLogin: 'r0w4n-peer-review[bot]',
+    modelResponse: JSON.stringify({
+      summary: 'Fixed the bug.',
+      findings: [],
+      coverage: [{ file: 'src/a.js', status: 'reviewed' }],
+      outstanding: [{ fingerprint: 'deadbeefdeadbeef', status: 'fixed' }],
+    }),
+    reviewThreads: [{
+      id: 'T1',
+      isResolved: false,
+      path: 'src/a.js',
+      line: 1,
+      comments: {
+        nodes: [{
+          id: 'C1',
+          body:
+            '<!-- peer-review-action:v1 -->\n' +
+            '<!-- peer-review-fingerprint: deadbeefdeadbeef -->\n' +
+            '<!-- peer-review-severity: blocking -->\n' +
+            '**Blocking: Bug**\n\nFix the bug.',
+          author: { __typename: 'Bot', login: 'r0w4n-peer-review' },
+        }],
+      },
+    }],
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.resolveCalls, ['T1']);
+  assert.match(result.checks[0].output.text, /resolved_threads: \["deadbeefdeadbeef"\]/);
+});
+
+test('app bot never attempts to approve its own authored PR', async () => {
+  const result = await runCase({
+    reviewable: true,
+    viewerLogin: 'r0w4n-peer-review',
+    fetchedPr: pull({ user: { login: 'r0w4n-peer-review[bot]' } }),
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.reviews.length, 1);
+  assert.equal(result.reviews[0].event, 'COMMENT');
 });

@@ -14,6 +14,12 @@ on:
         type: string
         default: ''
     secrets:
+      PEER_REVIEW_APP_ID:
+        description: 'Required. GitHub App ID for the r0w4n-peer-review reviewer app. There is no default or fallback.'
+        required: true
+      PEER_REVIEW_APP_PRIVATE_KEY:
+        description: 'Required. PEM private key for the r0w4n-peer-review reviewer app. There is no default or fallback.'
+        required: true
       OPENCODE_GO_API_KEY:
         required: false
       OPENROUTER_API_KEY:
@@ -21,13 +27,12 @@ on:
       OPENAI_API_KEY:
         required: false
 
-# The caller must grant at least these permissions. A called workflow cannot elevate them.
-# contents: write is required to arm auto-merge with the workflow token.
+# Only the trusted implementation checkout uses the workflow token. The reviewer acts with
+# the GitHub App installation token, whose app installation needs contents/pull-requests/checks
+# write and issues read so merges trigger downstream workflows. Caller permissions cannot widen
+# the app token and are not needed for review mutations.
 permissions:
-  contents: write
-  pull-requests: write
-  checks: write
-  issues: read
+  contents: read
 
 concurrency:
   group: peer-review-${{ github.repository }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
@@ -53,7 +58,21 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: reviewer-tool
           persist-credentials: false
+      - name: Fail closed on fork pull requests
+        run: node reviewer-tool/reviewer/fork-gate.mjs
+      - name: Verify GitHub App credentials
+        env:
+          PEER_REVIEW_APP_ID: ${{ secrets.PEER_REVIEW_APP_ID }}
+          PEER_REVIEW_APP_PRIVATE_KEY: ${{ secrets.PEER_REVIEW_APP_PRIVATE_KEY }}
+        run: node reviewer-tool/reviewer/verify-app-credentials.mjs
+      - name: Mint GitHub App installation token
+        id: app-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.PEER_REVIEW_APP_ID }}
+          private-key: ${{ secrets.PEER_REVIEW_APP_PRIVATE_KEY }}
       - name: Run peer review
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          PEER_REVIEW_APP_ID: ${{ secrets.PEER_REVIEW_APP_ID }}
         run: node reviewer-tool/reviewer/review.mjs
