@@ -35,6 +35,8 @@ async function runCase({
   secondFetchedPr = null,
   prFetchFails = false,
   reviewable = false,
+  protectedPath = false,
+  protectedRename = false,
   existingReview = false,
   existingReviewVerdict = 'clean',
   existingReviewUser = { login: 'github-actions[bot]', type: 'Bot' },
@@ -49,6 +51,11 @@ async function runCase({
   mergeBaseFails = false,
   reviewThreads = [],
 }) {
+  const changedPath = protectedRename
+    ? 'docs/renamed.md'
+    : protectedPath
+      ? '.github/workflows/ci.yml'
+      : 'src/a.js';
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'peer-review-gate-'));
   const eventPath = path.join(temp, 'event.json');
   fs.writeFileSync(eventPath, JSON.stringify({ action, changes, pull_request: eventPr }));
@@ -95,8 +102,8 @@ async function runCase({
       response = { merge_base_commit: { sha: baseSha } };
     } else if (url.startsWith('/repos/owner/repo/pulls/10/files')) {
       response = reviewable ? [{
-        filename: 'src/a.js',
-        status: 'modified',
+        filename: changedPath,
+        ...(protectedRename ? { status: 'renamed', previous_filename: 'rulesets/protected.yml' } : { status: 'modified' }),
         patch: '@@ -1 +1 @@\n-old\n+new',
       }] : [];
     } else if (url.startsWith('/repos/owner/repo/pulls/10/reviews')) {
@@ -115,7 +122,7 @@ async function runCase({
       const content = modelResponse ?? JSON.stringify({
         summary: 'Reviewed the changed file.',
         findings,
-        coverage: [{ file: 'src/a.js', status: 'reviewed' }],
+        coverage: [{ file: changedPath, status: 'reviewed' }],
         outstanding: [],
       });
       if (incompleteStream) {
@@ -307,8 +314,83 @@ test('clean verdict arms squash auto-merge when target branch protection is veri
   const result = await runCase({ reviewable: true, protectionVerified: true });
   assert.equal(result.code, 0, result.output);
   assert.equal(result.checks[0].conclusion, 'success');
+  assert.equal(result.reviews.length, 1);
+  assert.equal(result.reviews[0].event, 'APPROVE');
   assert.deepEqual(result.autoMergeCalls, [{ type: 'enable', prId: 'PR_10' }]);
   assert.match(result.checks[0].output.text, /"status":"armed"/);
+  assert.match(result.checks[0].output.text, /protected_paths: \[\]/);
+  assert.match(result.checks[0].output.summary, /Auto-merge: armed/);
+});
+
+test('clean protected-path PR gets COMMENT and never arms auto-merge, with a legible reason in check output and job log', async () => {
+  const result = await runCase({
+    reviewable: true,
+    protectedPath: true,
+    protectionVerified: true,
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.equal(result.reviews.length, 1);
+  assert.equal(result.reviews[0].event, 'COMMENT');
+  assert.deepEqual(result.autoMergeCalls, []);
+  assert.match(result.checks[0].output.text, /\.github\/workflows\/ci\.yml/);
+  assert.match(result.checks[0].output.text, /"status":"not_armed"/);
+  assert.match(result.checks[0].output.text, /"armed":false/);
+  assert.match(result.checks[0].output.text, /protected path\(s\) changed/);
+  assert.match(result.checks[0].output.text, /owner review and merge required/);
+  assert.match(result.checks[0].output.summary, /Auto-merge: not_armed/);
+  assert.match(result.checks[0].output.summary, /protected path\(s\) changed/);
+  assert.match(result.output, /Auto-merge: not_armed .*protected path\(s\) changed/);
+});
+
+test('protected path renamed to an unprotected destination still refuses auto-merge and names the origin', async () => {
+  const result = await runCase({
+    reviewable: true,
+    protectedRename: true,
+    protectionVerified: true,
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.equal(result.reviews[0].event, 'COMMENT');
+  assert.deepEqual(result.autoMergeCalls, []);
+  assert.match(result.checks[0].output.text, /rulesets\/protected\.yml -> docs\/renamed\.md/);
+  assert.match(result.checks[0].output.text, /"status":"not_armed"/);
+  assert.match(result.output, /Auto-merge: not_armed .*rulesets\/protected\.yml -> docs\/renamed\.md/);
+});
+
+test('clean protected-path PR disarms squash auto-merge armed from an earlier clean head', async () => {
+  const result = await runCase({
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+    reviewable: true,
+    protectedPath: true,
+    protectionVerified: true,
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.equal(result.reviews.length, 1);
+  assert.equal(result.reviews[0].event, 'COMMENT');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"disarmed"/);
+  assert.match(result.checks[0].output.text, /"armed":false/);
+  assert.match(result.checks[0].output.text, /protected path\(s\) changed/);
+  assert.match(result.output, /Auto-merge: disarmed .*protected path\(s\) changed/);
+});
+
+test('reused clean review on a protected-path head never arms and disarms armed auto-merge', async () => {
+  const result = await runCase({
+    action: 'edited',
+    reviewable: true,
+    protectedPath: true,
+    existingReview: true,
+    fetchedPr: pull({ auto_merge: { merge_method: 'squash' } }),
+    protectionVerified: true,
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'disable', prId: 'PR_10' }]);
+  assert.match(result.checks[0].output.text, /"status":"disarmed"/);
+  assert.match(result.checks[0].output.text, /protected path\(s\) changed/);
+  assert.match(result.output, /Auto-merge: disarmed .*protected path\(s\) changed/);
 });
 
 test('auto-merge is not armed when the required check is pinned to a different app', async () => {

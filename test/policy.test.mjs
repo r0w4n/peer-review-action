@@ -85,6 +85,7 @@ test('auto-merge preconditions block forks, non-ready PRs, and existing merge me
 
 test('auto-merge verdict check allows only a clean verdict with no outstanding blocking threads', () => {
   assert.equal(evaluateAutoMergeVerdict({ verdict: 'clean', outstandingThreads: 0 }).ok, true);
+  assert.equal(evaluateAutoMergeVerdict({ verdict: 'clean', outstandingThreads: 0, protectedPaths: [] }).ok, true);
 
   const blocking = evaluateAutoMergeVerdict({ verdict: 'blocking', outstandingThreads: 0 });
   assert.equal(blocking.ok, false);
@@ -95,6 +96,32 @@ test('auto-merge verdict check allows only a clean verdict with no outstanding b
   assert.equal(outstanding.ok, false);
   assert.equal(outstanding.armed, false);
   assert.match(outstanding.reason, /outstanding blocking thread/);
+});
+
+test('auto-merge verdict check refuses to arm when any protected path changed', () => {
+  const protectedDecision = evaluateAutoMergeVerdict({
+    verdict: 'clean',
+    outstandingThreads: 0,
+    protectedPaths: ['.github/workflows/peer-review.yml'],
+  });
+  assert.equal(protectedDecision.ok, false);
+  assert.equal(protectedDecision.armed, false);
+  assert.equal(protectedDecision.status, 'not_armed');
+  assert.match(protectedDecision.reason, /protected path\(s\) changed/);
+  assert.match(protectedDecision.reason, /\.github\/workflows\/peer-review\.yml/);
+  assert.match(protectedDecision.reason, /owner review and merge required/);
+
+  for (const malformed of [null, '.github/workflows/peer-review.yml']) {
+    const malformedDecision = evaluateAutoMergeVerdict({
+      verdict: 'clean',
+      outstandingThreads: 0,
+      protectedPaths: malformed,
+    });
+    assert.equal(malformedDecision.ok, false);
+    assert.equal(malformedDecision.armed, false);
+    assert.equal(malformedDecision.status, 'not_armed');
+    assert.match(malformedDecision.reason, /protected-path state is unavailable/);
+  }
 });
 
 test('stacked child on an unprotected parent branch is not armed', () => {
