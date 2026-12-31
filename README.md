@@ -127,6 +127,10 @@ Check conclusions:
 secrets, incomplete reviews, provider errors, fork PRs and superseded runs always
 produce `failure`. The reusable workflow job is also a status check, so every invoked
 unreviewed run exits nonzero; a missing dedicated check cannot mask a successful job.
+Preflight failures that happen before `review.mjs` runs (fork gate, missing/invalid app
+credentials or token minting) fail the reusable workflow job itself and emit no dedicated
+`peer-review` check run; the job is never success, skipped or neutral and the required
+context cannot be satisfied until a valid run emits it.
 The check output text is line-oriented metadata (`category`, `infrastructure`, `review_url`,
 `model`, `provider`, `attempts`, `retries`, `duration_ms`, `usage`, `estimated_cost_usd`,
 `implementer`, `auto_merge`, ...) so central can distinguish code findings from infrastructure
@@ -252,8 +256,9 @@ fresh PR re-read.
   never checks out or executes PR code and never arms auto-merge. Because GitHub withholds
   repository secrets from fork `pull_request` runs, a fork gate fails the job closed with a
   legible "manual review required" message before app credential validation, token minting or
-  any model call; this is still a failed job, never success, skipped or neutral. An owner
-  must review and approve manually.
+  any model call; this is still a failed job, never success, skipped or neutral, and no
+  dedicated `peer-review` check run is emitted on that path. An owner must review and approve
+  manually.
 - **Protected paths**: reviewed normally. A clean review may satisfy the `peer-review` check
   but never APPROVEs. Owner approval is left to GitHub-native rulesets/CODEOWNERS (or the
   documented owner bypass); the reviewer does not add a blocking thread or track the exemption.

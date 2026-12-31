@@ -335,8 +335,8 @@ async function run() {
     const updated = await checks.complete(conclusion, title, summary, text);
     if (!updated) {
       fail(
-        `Could not emit required check "${CHECK_NAME}". Check that the caller grants "checks: write" ` +
-          'and "pull-requests: write" permissions.',
+        `Could not emit required check "${CHECK_NAME}". Check that the reviewer GitHub App installation grants ` +
+          '"checks: write" and "pull-requests: write" permissions and that the installation token is valid.',
       );
       return 1;
     }
