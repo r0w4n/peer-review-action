@@ -110,6 +110,18 @@ test('auto-merge verdict check refuses to arm when any protected path changed', 
   assert.match(protectedDecision.reason, /protected path\(s\) changed/);
   assert.match(protectedDecision.reason, /\.github\/workflows\/peer-review\.yml/);
   assert.match(protectedDecision.reason, /owner review and merge required/);
+
+  for (const malformed of [null, '.github/workflows/peer-review.yml']) {
+    const malformedDecision = evaluateAutoMergeVerdict({
+      verdict: 'clean',
+      outstandingThreads: 0,
+      protectedPaths: malformed,
+    });
+    assert.equal(malformedDecision.ok, false);
+    assert.equal(malformedDecision.armed, false);
+    assert.equal(malformedDecision.status, 'not_armed');
+    assert.match(malformedDecision.reason, /protected-path state is unavailable/);
+  }
 });
 
 test('stacked child on an unprotected parent branch is not armed', () => {

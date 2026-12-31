@@ -70,7 +70,15 @@ export function evaluateAutoMergeVerdict({ verdict, outstandingThreads = 0, prot
       reason: `review verdict is "${verdict ?? 'unknown'}"; auto-merge is armed only on a clean verdict`,
     };
   }
-  if (Array.isArray(protectedPaths) && protectedPaths.length > 0) {
+  if (!Array.isArray(protectedPaths)) {
+    return {
+      ok: false,
+      status: 'not_armed',
+      armed: false,
+      reason: 'protected-path state is unavailable; auto-merge is never armed when protected-path classification is incomplete',
+    };
+  }
+  if (protectedPaths.length > 0) {
     const shown = protectedPaths.slice(0, 5).join(', ');
     const more = protectedPaths.length > 5 ? ` (+${protectedPaths.length - 5} more)` : '';
     return {
