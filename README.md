@@ -227,16 +227,21 @@ failures such as a provider 429 and never spend implementation effort on them.
 ## Auto-merge
 
 The workflow arms **squash** auto-merge itself through the GraphQL API using the GitHub App
-installation token, idempotently, only on a clean verdict with no outstanding blocking threads,
-on ready non-fork PRs whose target branch has verified required protection for `peer-review`
-(including a matching app source pin when one is configured). Because the merge is performed
+installation token, idempotently, only on a clean verdict with no outstanding blocking threads
+and no protected-path changes, on ready non-fork PRs whose target branch has verified required
+protection for `peer-review` (including a matching app source pin when one is configured).
+When any protected path changed (`.github/**`, `rulesets/**`, `*.ruleset.json|yaml`), the
+clean review still satisfies the `peer-review` check but auto-merge is not armed: the check
+output and job log report `status: not_armed` with a legible reason naming the protected
+path(s) and requiring owner review and merge. Because the merge is performed
 by the app bot rather than the workflow `GITHUB_TOKEN`, merges
 are not GitHub-internal: push-triggered downstream workflows fire and closing keywords in the PR
 body close linked issues. Arming never counts as approval; blocking findings
 still hold the required check. On a blocking or incomplete verdict, auto-merge is not armed. If
 squash auto-merge was already armed from an earlier clean head, the workflow disarms it on blocking,
-incomplete, infrastructure or configuration failures and reports
-`status: disarmed`, or reports `status: disarm_failed` with the reason if it cannot be disarmed. If the initial PR metadata
+incomplete, infrastructure or configuration failures, and when a later head introduces a
+protected-path change, reporting `status: disarmed`, or `status: disarm_failed` with the reason
+if it cannot be disarmed. If the initial PR metadata
 fetch fails with an infrastructure error, the event payload's auto-merge data is used to disarm.
 If the pre-publish metadata re-read fails, the PR data from the initial successful fetch is used.
 The workflow never direct-merges, never bypasses checks, never replaces an existing merge method
@@ -260,8 +265,10 @@ fresh PR re-read.
   dedicated `peer-review` check run is emitted on that path. An owner must review and approve
   manually.
 - **Protected paths**: reviewed normally. A clean review may satisfy the `peer-review` check
-  but never APPROVEs. Owner approval is left to GitHub-native rulesets/CODEOWNERS (or the
-  documented owner bypass); the reviewer does not add a blocking thread or track the exemption.
+  but never APPROVEs and never arms auto-merge; if auto-merge was already armed from an earlier
+  clean head, a later head that changes a protected path disarms it. Owner approval and merge
+  are left to GitHub-native rulesets/CODEOWNERS (or the documented owner bypass); the reviewer
+  does not add a blocking thread or track the exemption.
 
 ## Trust boundary
 
@@ -321,8 +328,8 @@ limits, schema validation, fingerprints and thread matching, path policy and dif
 inline review payload shape, fork fail-closed gate and policy, reviewer login matching,
 GitHub App credential preflight and workflow token plumbing (app credentials required,
 `github.token` never passed, `actions/create-github-app-token` used), app-bot thread ownership,
-required-check app source binding, auto-merge preconditions and the removal of the daily review
-budget.
+required-check app source binding, auto-merge preconditions including protected-path
+arm refusal/disarm and the removal of the daily review budget.
 
 ## Local checks
 

@@ -61,13 +61,25 @@ export function evaluateAutoMergePreconditions(pr) {
   return { ok: true };
 }
 
-export function evaluateAutoMergeVerdict({ verdict, outstandingThreads = 0 } = {}) {
+export function evaluateAutoMergeVerdict({ verdict, outstandingThreads = 0, protectedPaths = [] } = {}) {
   if (verdict !== 'clean') {
     return {
       ok: false,
       status: 'not_armed',
       armed: false,
       reason: `review verdict is "${verdict ?? 'unknown'}"; auto-merge is armed only on a clean verdict`,
+    };
+  }
+  if (Array.isArray(protectedPaths) && protectedPaths.length > 0) {
+    const shown = protectedPaths.slice(0, 5).join(', ');
+    const more = protectedPaths.length > 5 ? ` (+${protectedPaths.length - 5} more)` : '';
+    return {
+      ok: false,
+      status: 'not_armed',
+      armed: false,
+      reason:
+        `protected path(s) changed (${shown}${more}); auto-merge is never armed on protected-path PRs ` +
+        '(owner review and merge required)',
     };
   }
   if (outstandingThreads > 0) {

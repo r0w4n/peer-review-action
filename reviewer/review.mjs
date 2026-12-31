@@ -16,6 +16,7 @@ import {
 } from './lib/fingerprint.mjs';
 import {
   classifyFile,
+  isProtectedPath,
   parseNewLineNumbers,
 } from './lib/paths.mjs';
 import {
@@ -331,6 +332,9 @@ async function run() {
     }
     log(`Outcome: ${conclusion} (${category}) — ${title}`);
     log(`Summary: ${summary}`);
+    if (extra.auto_merge) {
+      log(`Auto-merge: ${extra.auto_merge.status} (armed=${Boolean(extra.auto_merge.armed)}) — ${extra.auto_merge.reason ?? 'no reason'}`);
+    }
     const text = renderCheckText({ category, infrastructure, ...extra });
     const updated = await checks.complete(conclusion, title, summary, text);
     if (!updated) {
@@ -462,6 +466,62 @@ async function run() {
     });
   }
 
+  // Changed files and policy classification (needed before reuse so protected
+  // paths still block/disarm auto-merge on an already-reviewed head).
+  let rawFiles;
+  try {
+    rawFiles = await gh.listPullFiles(owner, repo, number);
+  } catch (error) {
+    return finish({
+      conclusion: 'failure',
+      title: 'Peer review failed: could not list changed files',
+      summary: `GitHub API error while listing changed files: ${error.message}. No review was published.`,
+      category: 'infrastructure',
+      infrastructure: true,
+      extra: { root_cause: error.message, head_sha: headSha, base_branch: baseBranch },
+    });
+  }
+  if (rawFiles.length >= MAX_FILES) {
+    return finish({
+      conclusion: 'failure',
+      title: 'Peer review failed: incomplete review (too many changed files)',
+      summary:
+        `The PR has at least ${MAX_FILES} changed files. The GitHub files API cannot provide a complete diff, ` +
+        'so this is an incomplete-review failure, not a clean verdict.',
+      category: 'incomplete',
+      infrastructure: false,
+      extra: { root_cause: 'changed file count reached API pagination cap', max_files: MAX_FILES },
+    });
+  }
+  const classified = rawFiles.map(classifyFile);
+  const truncated = classified.filter((file) => file.missingPatch);
+  if (truncated.length > 0) {
+    const names = truncated.map((file) => file.path).join(', ');
+    return finish({
+      conclusion: 'failure',
+      title: 'Peer review failed: incomplete review (diff patch unavailable or truncated)',
+      summary:
+        `The diff for these eligible files could not be fetched in full: ${names}. ` +
+        'Missing or truncated eligible changes fail closed; they are never disclosed as clean.',
+      category: 'incomplete',
+      infrastructure: false,
+      extra: { root_cause: `missing patch for: ${names}`, truncated_files: truncated.map((file) => file.path) },
+    });
+  }
+
+  const eligibleFiles = classified.filter((file) => !file.excluded);
+  const excludedFiles = classified.filter((file) => file.excluded);
+  const protectedPaths = classified
+    .filter((file) => file.protected)
+    .map((file) => {
+      if (isProtectedPath(file.path)) return file.path;
+      return file.previousPath ? `${file.previousPath} -> ${file.path}` : file.path;
+    });
+  const renameMap = new Map(
+    classified.filter((file) => file.previousPath).map((file) => [file.previousPath, file.path]),
+  );
+  const eligibleByPath = new Map(eligibleFiles.map((file) => [file.path, file]));
+
   // Identical completed identities are reused with zero additional inference.
   const existingReview = reviews.find((review) => {
     if (review.commit_id !== headSha) return false;
@@ -496,6 +556,7 @@ async function run() {
     const autoMergeDecision = evaluateAutoMergeVerdict({
       verdict: clean ? 'clean' : 'blocking',
       outstandingThreads: outstanding.length,
+      protectedPaths,
     });
     const autoMerge = await settleAutoMerge({
       gh,
@@ -536,7 +597,8 @@ async function run() {
         ? 'Peer review passed (existing review reused for this head)'
         : 'Peer review failed: existing blocking findings for this head',
       summary: clean
-        ? `Reused the completed clean review for ${headSha.slice(0, 12)} on base "${baseBranch}".`
+        ? `Reused the completed clean review for ${headSha.slice(0, 12)} on base "${baseBranch}". ` +
+          `Auto-merge: ${autoMerge.status}${autoMerge.reason ? ` — ${autoMerge.reason}` : ''}.`
         : `Reused the completed blocking review for ${headSha.slice(0, 12)} on base "${baseBranch}". Fix findings or push a new head.`,
       category: clean ? 'clean' : 'blocking',
       infrastructure: false,
@@ -550,44 +612,6 @@ async function run() {
       },
     });
   }
-
-  // Changed files and policy classification.
-  const rawFiles = await gh.listPullFiles(owner, repo, number);
-  if (rawFiles.length >= MAX_FILES) {
-    return finish({
-      conclusion: 'failure',
-      title: 'Peer review failed: incomplete review (too many changed files)',
-      summary:
-        `The PR has at least ${MAX_FILES} changed files. The GitHub files API cannot provide a complete diff, ` +
-        'so this is an incomplete-review failure, not a clean verdict.',
-      category: 'incomplete',
-      infrastructure: false,
-      extra: { root_cause: 'changed file count reached API pagination cap', max_files: MAX_FILES },
-    });
-  }
-  const classified = rawFiles.map(classifyFile);
-  const truncated = classified.filter((file) => file.missingPatch);
-  if (truncated.length > 0) {
-    const names = truncated.map((file) => file.path).join(', ');
-    return finish({
-      conclusion: 'failure',
-      title: 'Peer review failed: incomplete review (diff patch unavailable or truncated)',
-      summary:
-        `The diff for these eligible files could not be fetched in full: ${names}. ` +
-        'Missing or truncated eligible changes fail closed; they are never disclosed as clean.',
-      category: 'incomplete',
-      infrastructure: false,
-      extra: { root_cause: `missing patch for: ${names}`, truncated_files: truncated.map((file) => file.path) },
-    });
-  }
-
-  const eligibleFiles = classified.filter((file) => !file.excluded);
-  const excludedFiles = classified.filter((file) => file.excluded);
-  const protectedPaths = classified.filter((file) => file.protected).map((file) => file.path);
-  const renameMap = new Map(
-    classified.filter((file) => file.previousPath).map((file) => [file.previousPath, file.path]),
-  );
-  const eligibleByPath = new Map(eligibleFiles.map((file) => [file.path, file]));
 
   // Reviewer-owned unresolved blocking threads (never human-authored threads).
   const outstandingThreads = await loadOutstandingBlockingThreads(gh, owner, repo, number, viewerLogin);
@@ -1026,10 +1050,11 @@ async function run() {
     }
   }
 
-  // Auto-merge is armed only on a clean verdict with no outstanding blocking threads.
+  // Auto-merge is armed only on a clean verdict with no outstanding blocking threads and no protected-path changes.
   const autoMergeDecision = evaluateAutoMergeVerdict({
     verdict,
     outstandingThreads: retainedThreads.length,
+    protectedPaths,
   });
   const autoMerge = await settleAutoMerge({
     gh,
@@ -1090,7 +1115,8 @@ async function run() {
       summary:
         `Clean review of ${headSha.slice(0, 12)} on base "${baseBranch}" with \`${config.model.raw}\`. ` +
         `${advisoryFindings.length} advisory finding(s), 0 blocking findings. ` +
-        `Implementer check: ${config.implementer.status}.`,
+        `Implementer check: ${config.implementer.status}. ` +
+        `Auto-merge: ${autoMerge.status}${autoMerge.reason ? ` — ${autoMerge.reason}` : ''}.`,
       category: 'clean',
       infrastructure: false,
       extra: finalExtra,
