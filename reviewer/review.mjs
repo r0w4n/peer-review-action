@@ -228,7 +228,10 @@ async function run() {
   log(`Starting peer review: event=${process.env.GITHUB_EVENT_NAME ?? '?'} repo=${process.env.GITHUB_REPOSITORY ?? '?'} model=${process.env.REVIEW_MODEL ?? '(unset)'}`);
   const token = (process.env.GITHUB_TOKEN ?? '').trim();
   if (!token) {
-    fail('GITHUB_TOKEN is not available. The caller must let GitHub pass the automatic token. Zero model calls made.');
+    fail(
+      'GITHUB_TOKEN is not available. The reusable workflow must mint and pass the GitHub App installation token. ' +
+        'There is no fallback to the workflow token. Zero model calls made.',
+    );
     return 1;
   }
   const [owner, repo] = String(process.env.GITHUB_REPOSITORY ?? '').split('/');
@@ -401,6 +404,7 @@ async function run() {
       extra: { root_cause: 'viewer login unavailable', head_sha: headSha, base_branch: baseBranch },
     });
   }
+  log(`Reviewer identity: ${viewerLogin}`);
   const reviews = await gh.listReviews(owner, repo, number);
 
   // Identity: repository, PR number, head SHA, target branch, effective merge-base SHA.
@@ -918,8 +922,7 @@ async function run() {
   const canApprove = verdict === 'clean' && protectedPaths.length === 0;
   const shouldAttemptApprove =
     canApprove &&
-    !(current.user?.login && viewerLogin && current.user.login === viewerLogin) &&
-    current.user?.login !== 'github-actions[bot]';
+    !(current.user?.login && isReviewerLogin(current.user.login, viewerLogin));
   const reviewPayload = {
     commit_id: headSha,
     body: reviewBody,

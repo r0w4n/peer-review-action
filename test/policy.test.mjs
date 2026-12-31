@@ -34,6 +34,16 @@ test('reviewer login accepts REST and GraphQL Actions bot logins', () => {
   assert.equal(isReviewerLogin('', 'github-actions'), false);
 });
 
+test('reviewer login recognises its own GitHub App bot under REST and GraphQL identity forms', () => {
+  assert.equal(isReviewerLogin('r0w4n-peer-review[bot]', 'r0w4n-peer-review'), true);
+  assert.equal(isReviewerLogin('r0w4n-peer-review', 'r0w4n-peer-review[bot]'), true);
+  assert.equal(isReviewerLogin('R0W4N-Peer-Review[bot]', 'r0w4n-peer-review[bot]'), true);
+  assert.equal(isReviewerLogin('r0w4n-peer-review[bot]', 'github-actions'), false);
+  assert.equal(isReviewerLogin('r0w4n-peer-review', 'github-actions'), false);
+  assert.equal(isReviewerLogin('some-human', 'r0w4n-peer-review[bot]'), false);
+  assert.equal(isReviewerLogin('r0w4n-peer-review[bot]', ''), false);
+});
+
 test('superseded runs fail closed even when the head SHA moved', () => {
   assert.equal(supersededConclusion(), 'failure');
 });
