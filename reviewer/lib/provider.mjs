@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import { PROVIDERS } from './config.mjs';
 
 export const LIMITS = {
   maxAttempts: 3,
@@ -9,12 +8,17 @@ export const LIMITS = {
   requestTimeoutMs: 25 * 60 * 1000,
 };
 
-// Optional price table in USD per million tokens. Unknown models report null cost.
+// Optional price table in USD per million tokens, keyed by the resolved review
+// endpoint: the same model id can carry different pricing on different endpoints,
+// so a known model on an unknown endpoint reports unknown cost, never a guess.
+// Unknown endpoints and unknown models report null cost.
 export const PRICES_USD_PER_MILLION = {
-  'gpt-4o': { input: 2.5, output: 10 },
-  'gpt-4o-mini': { input: 0.15, output: 0.6 },
-  'gpt-4.1': { input: 2, output: 8 },
-  'gpt-4.1-mini': { input: 0.4, output: 1.6 },
+  'https://api.openai.com/v1': {
+    'gpt-4o': { input: 2.5, output: 10 },
+    'gpt-4o-mini': { input: 0.15, output: 0.6 },
+    'gpt-4.1': { input: 2, output: 8 },
+    'gpt-4.1-mini': { input: 0.4, output: 1.6 },
+  },
 };
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -34,14 +38,12 @@ export function normalizeUsage(rawUsage) {
   return { input_tokens: input, output_tokens: output, total_tokens: total };
 }
 
-export function estimateCostUsd(modelId, usage) {
+export function estimateCostUsd(endpoint, modelId, usage) {
   if (!usage) return null;
-  const key = String(modelId ?? '').toLowerCase();
-  const priceKey = Object.keys(PRICES_USD_PER_MILLION).find(
-    (name) => key === name || key.endsWith(`/${name}`),
-  );
-  if (!priceKey) return null;
-  const price = PRICES_USD_PER_MILLION[priceKey];
+  const table = PRICES_USD_PER_MILLION[String(endpoint ?? '').toLowerCase()];
+  if (!table) return null;
+  const price = table[String(modelId ?? '').toLowerCase()];
+  if (!price) return null;
   if (!Number.isFinite(usage.input_tokens) || !Number.isFinite(usage.output_tokens)) return null;
   return Number(((usage.input_tokens * price.input + usage.output_tokens * price.output) / 1_000_000).toFixed(6));
 }
@@ -57,12 +59,15 @@ function extractContent(message) {
   return '';
 }
 
+// Minimal-compatible request body: the intersection every supported endpoint
+// accepts. No temperature (some endpoints reject 0), no provider-specific
+// parameters. If an endpoint rejects a parameter, the rejection surfaces
+// legibly and is never retried with different semantics.
 function buildRequestBody({ modelId, messages }) {
   return {
     model: modelId,
     messages,
     max_tokens: LIMITS.maxOutputTokens,
-    temperature: 0,
     stream: true,
     stream_options: { include_usage: true },
     response_format: { type: 'json_object' },
@@ -142,33 +147,41 @@ async function readStreamedCompletion(response) {
 }
 
 /**
- * Call the selected provider with bounded retries and a shared wall-clock deadline.
- * A single provider is used. No fallback provider exists.
+ * Call the configured review endpoint with bounded retries and a shared wall-clock
+ * deadline. A single endpoint is used. No fallback endpoint or provider exists.
+ * `legacy` carries the temporary legacy-provider request extras (session header,
+ * vendor headers); the generic path sends none of them.
  */
 export async function callProvider({
-  provider,
   model,
   modelId,
+  endpoint,
   apiKey,
+  legacy = null,
   messages,
   deadline,
   session = '00000000-0000-4000-8000-000000000000',
   fetchImpl = globalThis.fetch,
   sleepImpl = defaultSleep,
 }) {
-  const config = PROVIDERS[provider];
   const startedAt = Date.now();
   const resultBase = {
     model,
-    provider,
+    endpoint,
     usage: null,
     attempts: 0,
     retries: 0,
     durationMs: 0,
     estimatedCostUsd: null,
   };
-  if (!config) {
-    return { ok: false, kind: 'invalid', infrastructure: false, message: `Unsupported provider "${provider}".`, ...resultBase };
+  if (typeof endpoint !== 'string' || !endpoint.trim()) {
+    return {
+      ok: false,
+      kind: 'invalid',
+      infrastructure: false,
+      message: 'Review endpoint is missing. Configuration validation should have caught this; no request was made.',
+      ...resultBase,
+    };
   }
 
   let lastFailure = null;
@@ -192,15 +205,15 @@ export async function callProvider({
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
       'User-Agent': 'peer-review-action/1.0',
-      ...(provider === 'openrouter' ? { 'X-Title': 'peer-review-action' } : {}),
-      ...(config.needsSessionHeader ? { 'x-opencode-session': session } : {}),
+      ...(legacy?.extraHeaders ?? {}),
+      ...(legacy?.needsSessionHeader ? { 'x-opencode-session': session } : {}),
     };
 
     attemptsMade = attempt;
     let response;
     let text;
     try {
-      response = await fetchImpl(`${config.baseUrl}/chat/completions`, {
+      response = await fetchImpl(`${endpoint}/chat/completions`, {
         method: 'POST',
         headers,
         body: JSON.stringify(buildRequestBody({ modelId, messages })),
@@ -269,7 +282,7 @@ export async function callProvider({
     }
 
     const usage = normalizeUsage(json?.usage);
-    const estimatedCostUsd = estimateCostUsd(modelId, usage);
+    const estimatedCostUsd = estimateCostUsd(endpoint, modelId, usage);
     const choice = json?.choices?.[0];
     const content = extractContent(choice?.message);
     const finishReason = choice?.finish_reason ?? null;

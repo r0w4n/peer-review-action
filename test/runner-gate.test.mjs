@@ -62,6 +62,7 @@ async function runCase({
   const checks = [];
   const reviews = [];
   const providerCalls = [];
+  let providerHeaders = null;
   const autoMergeCalls = [];
   const resolveCalls = [];
   const authHeaders = [];
@@ -119,6 +120,7 @@ async function runCase({
       }] : [];
     } else if (url === '/chat/completions') {
       providerCalls.push(body);
+      providerHeaders = { ...req.headers };
       const content = modelResponse ?? JSON.stringify({
         summary: 'Reviewed the changed file.',
         findings,
@@ -201,7 +203,7 @@ async function runCase({
       child.on('error', reject);
       child.on('close', resolve);
     });
-    return { code, checks, reviews, providerCalls, autoMergeCalls, resolveCalls, authHeaders, pullReads, output };
+    return { code, checks, reviews, providerCalls, providerHeaders, autoMergeCalls, resolveCalls, authHeaders, pullReads, output };
   } finally {
     server.close();
     fs.rmSync(temp, { recursive: true, force: true });
@@ -263,6 +265,95 @@ test('unreviewed early exits cannot satisfy the gate', async (t) => {
     await t.test(name, async () => {
       const result = await runCase(options);
       assertGateClosed(result, checks);
+    });
+  }
+});
+
+test('generic configuration reviews through the configured endpoint with a minimal request', async () => {
+  const result = await runCase({
+    reviewable: true,
+    protectionVerified: true,
+    env: {
+      REVIEW_MODEL: 'subq-savant-1.5',
+      REVIEW_ENDPOINT: 'https://api.subq.ai/v1',
+      PEER_REVIEW_API_KEY: 'test-key',
+      OPENAI_API_KEY: '',
+      TEST_PROVIDER_URL: 'https://api.subq.ai/v1/chat/completions',
+    },
+  });
+  assert.equal(result.code, 0, result.output);
+  assert.equal(result.checks[0].conclusion, 'success');
+  assert.equal(result.providerCalls.length, 1);
+  assert.equal(result.providerCalls[0].model, 'subq-savant-1.5');
+  assert.equal('temperature' in result.providerCalls[0], false);
+  assert.equal(result.providerHeaders.authorization, 'Bearer test-key');
+  assert.equal(result.providerHeaders['x-opencode-session'], undefined);
+  assert.equal(result.providerHeaders['x-title'], undefined);
+  assert.match(result.checks[0].output.text, /model: subq-savant-1\.5/);
+  assert.match(result.checks[0].output.text, /provider: api\.subq\.ai/);
+  assert.deepEqual(result.autoMergeCalls, [{ type: 'enable', prId: 'PR_10' }]);
+});
+
+test('generic configuration failures fail closed with zero model calls', async (t) => {
+  const cases = {
+    'missing endpoint': {
+      options: {
+        env: { REVIEW_MODEL: 'subq-savant-1.5', REVIEW_ENDPOINT: '', PEER_REVIEW_API_KEY: 'k', OPENAI_API_KEY: '' },
+      },
+      pattern: /PEER_REVIEW_ENDPOINT/,
+    },
+    'http endpoint': {
+      options: {
+        env: { REVIEW_MODEL: 'subq-savant-1.5', REVIEW_ENDPOINT: 'http://api.subq.ai/v1', PEER_REVIEW_API_KEY: 'k', OPENAI_API_KEY: '' },
+      },
+      pattern: /https/,
+    },
+    'credentials embedded in endpoint': {
+      options: {
+        env: { REVIEW_MODEL: 'subq-savant-1.5', REVIEW_ENDPOINT: 'https://user:pass@api.subq.ai/v1', PEER_REVIEW_API_KEY: 'k', OPENAI_API_KEY: '' },
+      },
+      pattern: /credentials/,
+    },
+    'query string in endpoint': {
+      options: {
+        env: { REVIEW_MODEL: 'subq-savant-1.5', REVIEW_ENDPOINT: 'https://api.subq.ai/v1?key=x', PEER_REVIEW_API_KEY: 'k', OPENAI_API_KEY: '' },
+      },
+      pattern: /query string/,
+    },
+    'missing dedicated key': {
+      options: {
+        env: { REVIEW_MODEL: 'subq-savant-1.5', REVIEW_ENDPOINT: 'https://api.subq.ai/v1', PEER_REVIEW_API_KEY: '', OPENAI_API_KEY: 'other-key' },
+      },
+      pattern: /PEER_REVIEW_API_KEY/,
+    },
+    'mixed legacy prefix and endpoint': {
+      options: {
+        env: { REVIEW_MODEL: 'opencode-go/subq-savant-1.5', REVIEW_ENDPOINT: 'https://api.subq.ai/v1', OPENCODE_GO_API_KEY: 'k' },
+      },
+      pattern: /one, not both/,
+    },
+    'implementer equal across gateway spellings': {
+      options: {
+        env: {
+          REVIEW_MODEL: 'subq-savant-1.5',
+          REVIEW_ENDPOINT: 'https://api.subq.ai/v1',
+          PEER_REVIEW_API_KEY: 'k',
+          IMPLEMENTER_MODEL: 'openrouter/subquadratic/subq-savant-1.5',
+          OPENAI_API_KEY: '',
+        },
+      },
+      pattern: /same effective model/,
+    },
+  };
+  for (const [name, { options, pattern }] of Object.entries(cases)) {
+    await t.test(name, async () => {
+      const result = await runCase(options);
+      assertGateClosed(result, 1);
+      assert.equal(result.providerCalls.length, 0);
+      assert.match(result.checks[0].output.title, /configuration error/);
+      assert.match(result.checks[0].output.text, /category: config/);
+      assert.match(result.checks[0].output.text, pattern);
+      assert.match(result.checks[0].output.text, /Zero model calls made/);
     });
   }
 });

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { LEGACY_PROVIDERS } from '../reviewer/lib/config.mjs';
 import { LIMITS, callProvider, deriveSessionId, estimateCostUsd } from '../reviewer/lib/provider.mjs';
 
 function response(status, body, headers = {}) {
@@ -36,13 +37,22 @@ const successBody = {
 };
 
 const baseArgs = () => ({
-  provider: 'openai',
   model: 'openai/gpt-4o',
   modelId: 'gpt-4o',
+  endpoint: 'https://api.openai.com/v1',
   apiKey: 'test-key',
+  legacy: LEGACY_PROVIDERS.openai,
   messages: [{ role: 'user', content: 'hi' }],
   deadline: Date.now() + 60000,
   sleepImpl: async () => {},
+});
+
+const genericArgs = () => ({
+  ...baseArgs(),
+  model: 'subq-savant-1.5',
+  modelId: 'subq-savant-1.5',
+  endpoint: 'https://api.subq.ai/v1',
+  legacy: null,
 });
 
 test('retries a 429 and then succeeds within the attempt cap', async () => {
@@ -154,19 +164,113 @@ test('opencode-go sends the mandatory session header', async () => {
   };
   await callProvider({
     ...baseArgs(),
-    provider: 'opencode-go',
     model: 'opencode-go/subq-savant-1.5',
     modelId: 'subq-savant-1.5',
+    endpoint: LEGACY_PROVIDERS['opencode-go'].baseUrl,
+    legacy: LEGACY_PROVIDERS['opencode-go'],
     session: deriveSessionId('seed'),
     fetchImpl,
   });
   assert.match(seenHeaders['x-opencode-session'], /^[0-9a-f-]{36}$/);
   assert.equal(seenHeaders.Authorization, 'Bearer test-key');
+  assert.equal(seenHeaders['X-Title'], undefined);
 });
 
-test('deriveSessionId is stable and estimateCostUsd is null for unknown models', () => {
+test('legacy openrouter keeps its vendor header', async () => {
+  let seenHeaders = null;
+  const fetchImpl = async (_url, init) => {
+    seenHeaders = init.headers;
+    return response(200, successBody);
+  };
+  await callProvider({
+    ...baseArgs(),
+    model: 'openrouter/openai/gpt-4o',
+    modelId: 'openai/gpt-4o',
+    endpoint: LEGACY_PROVIDERS.openrouter.baseUrl,
+    legacy: LEGACY_PROVIDERS.openrouter,
+    fetchImpl,
+  });
+  assert.equal(seenHeaders['X-Title'], 'peer-review-action');
+  assert.equal(seenHeaders['x-opencode-session'], undefined);
+});
+
+test('generic configuration sends no provider-specific headers', async () => {
+  let seenUrl = null;
+  let seenHeaders = null;
+  const fetchImpl = async (url, init) => {
+    seenUrl = url;
+    seenHeaders = init.headers;
+    return response(200, successBody);
+  };
+  const result = await callProvider({ ...genericArgs(), fetchImpl });
+  assert.equal(result.ok, true);
+  assert.equal(seenUrl, 'https://api.subq.ai/v1/chat/completions');
+  assert.equal(seenHeaders.Authorization, 'Bearer test-key');
+  assert.equal(seenHeaders['Content-Type'], 'application/json');
+  assert.equal(seenHeaders['X-Title'], undefined);
+  assert.equal(seenHeaders['x-opencode-session'], undefined);
+});
+
+test('request body is minimal-compatible: no temperature on any path', async () => {
+  let sentBody = null;
+  const legacyFetch = async (_url, init) => {
+    sentBody = JSON.parse(init.body);
+    return response(200, successBody);
+  };
+  await callProvider({ ...baseArgs(), fetchImpl: legacyFetch });
+  assert.equal('temperature' in sentBody, false);
+  assert.equal(sentBody.max_tokens, LIMITS.maxOutputTokens);
+  assert.equal(sentBody.stream, true);
+
+  const genericFetch = async (_url, init) => {
+    sentBody = JSON.parse(init.body);
+    return response(200, successBody);
+  };
+  await callProvider({ ...genericArgs(), fetchImpl: genericFetch });
+  assert.equal(sentBody.model, 'subq-savant-1.5');
+  assert.equal('temperature' in sentBody, false);
+});
+
+test('an unsupported-parameter rejection fails legibly and is not retried with different semantics', async () => {
+  let calls = 0;
+  let sentBody = null;
+  const fetchImpl = async (_url, init) => {
+    calls += 1;
+    sentBody = JSON.parse(init.body);
+    return response(400, '{"error":{"message":"Unsupported parameter: \'stream_options\'"}}');
+  };
+  const result = await callProvider({ ...genericArgs(), fetchImpl });
+  assert.equal(result.ok, false);
+  assert.equal(result.infrastructure, true);
+  assert.equal(result.kind, 'http');
+  assert.equal(calls, 1);
+  assert.match(result.message, /HTTP 400/);
+  assert.match(result.message, /Unsupported parameter/);
+  assert.equal('temperature' in sentBody, false);
+});
+
+test('missing endpoint fails legibly without any request', async () => {
+  let calls = 0;
+  const result = await callProvider({ ...genericArgs(), endpoint: '', fetchImpl: async () => { calls += 1; } });
+  assert.equal(result.ok, false);
+  assert.equal(result.kind, 'invalid');
+  assert.equal(calls, 0);
+  assert.match(result.message, /endpoint is missing/i);
+});
+
+test('deriveSessionId is stable and unknown model/endpoint costs are null, never a guess', () => {
   assert.equal(deriveSessionId('seed'), deriveSessionId('seed'));
-  assert.equal(estimateCostUsd('subq-savant-1.5', { input_tokens: 1, output_tokens: 1 }), null);
+  const usage = { input_tokens: 100, output_tokens: 20 };
+  // Known endpoint, known model: real number.
+  assert.equal(estimateCostUsd('https://api.openai.com/v1', 'gpt-4o', usage), 0.00045);
+  // Known model on a different endpoint: unknown pricing, never the OpenAI number.
+  assert.equal(estimateCostUsd('https://api.subq.ai/v1', 'gpt-4o', usage), null);
+  // Unknown model on a known endpoint: unknown.
+  assert.equal(estimateCostUsd('https://api.openai.com/v1', 'subq-savant-1.5', usage), null);
+  // Legacy gateway endpoints: unknown.
+  assert.equal(estimateCostUsd('https://openrouter.ai/api/v1', 'openai/gpt-4o', usage), null);
+  assert.equal(estimateCostUsd(null, 'gpt-4o', usage), null);
+  assert.equal(estimateCostUsd('https://api.openai.com/v1', 'gpt-4o', null), null);
 });
 
 test('streams the completion and reassembles chunk-split UTF-8, CRLF, finish reason and usage', async () => {

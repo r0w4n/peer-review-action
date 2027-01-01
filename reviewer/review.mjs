@@ -408,9 +408,10 @@ async function run() {
     return finish({ ...outcome, extra: { ...outcome.extra, head_repo: headRepo, base_repo: baseRepo } });
   }
 
-  // Configuration validation: explicit model, explicit provider secret, no fallback.
+  // Configuration validation: explicit model, explicit endpoint, explicit key, no fallback.
   const config = validateConfig({
     reviewModel: process.env.REVIEW_MODEL ?? '',
+    reviewEndpoint: process.env.REVIEW_ENDPOINT ?? '',
     implementerModel: process.env.IMPLEMENTER_MODEL ?? '',
     env: process.env,
   });
@@ -424,6 +425,7 @@ async function run() {
       extra: { root_cause: config.message, config_code: config.code },
     });
   }
+  log(`Reviewer endpoint: ${config.endpoint} (model id verbatim: ${config.modelId})`);
 
   const viewerLogin = await gh.getViewerLogin();
   if (!viewerLogin) {
@@ -741,10 +743,11 @@ async function run() {
 
     const sessionSeed = `${process.env.GITHUB_RUN_ID ?? 'run'}:${owner}/${repo}#${number}:${headSha}`;
     const result = await callProvider({
-      provider: config.providerName,
       model: config.model.raw,
       modelId: config.modelId,
+      endpoint: config.endpoint,
       apiKey: config.apiKey,
+      legacy: config.legacy,
       messages: built.messages,
       deadline,
       session: deriveSessionId(sessionSeed),
