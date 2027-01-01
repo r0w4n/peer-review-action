@@ -40,26 +40,40 @@ caller runs):
   `github.token`. Missing or invalid app credentials fail closed with a legible job-log error,
   zero model calls, a failed job (never success, skipped or neutral), and no fallback to
   `GITHUB_TOKEN`.
-- Variable `PEER_REVIEW_MODEL`: a model reference such as `opencode-go/subq-savant-1.5`,
-  `openrouter/anthropic/claude-sonnet-4` or `openai/gpt-4o`. There is no default model.
-  If the variable is unset or empty, the gate fails legibly and names
-  `vars.PEER_REVIEW_MODEL`. Zero model calls are made.
-- One provider secret matching the model prefix:
-  - `opencode-go/...` needs `OPENCODE_GO_API_KEY`
-  - `openrouter/...` needs `OPENROUTER_API_KEY`
-  - `openai/...` needs `OPENAI_API_KEY`
-  A missing secret fails immediately and names the secret. There is no silent fallback.
+- Variable `PEER_REVIEW_ENDPOINT`: the `https://` base URL of an OpenAI-compatible chat
+  completions endpoint, for example `https://api.subq.ai/v1`. The endpoint must be https
+  and must not embed credentials or a query string. There is no default endpoint. If the
+  variable is unset or empty, the gate fails legibly and names `vars.PEER_REVIEW_ENDPOINT`.
+  Zero model calls are made.
+- Variable `PEER_REVIEW_MODEL`: the plain model id exactly as the endpoint expects it, for
+  example `subq-savant-1.5` (or `subquadratic/subq-savant-1.5` on a gateway using
+  vendor-prefixed ids). There is no default model. If the variable is unset or empty, the
+  gate fails legibly and names `vars.PEER_REVIEW_MODEL`. Zero model calls are made.
+- Secret `PEER_REVIEW_API_KEY`: a dedicated peer-review key for the endpoint. Never reuse
+  another integration's key (for example `OPENCODE_GO_API_KEY`). A missing or empty secret
+  fails immediately and names it. There is no silent fallback to any other key or provider.
 - Optional variable `PEER_IMPLEMENTER_MODEL`: the implementer model, if trusted automation
-  knows it. It is compared through documented mappings (`openrouter/openai/<id>` equals
-  `openai/<id>`, `opencode-go/subq-savant-1.5` equals `openrouter/subquadratic/subq-savant-1.5`).
-  Confirmed equality fails the gate with zero model calls. Unset means "unverified", not a
-  failure.
+  knows it. It is compared through documented identity mappings that strip gateway prefixes
+  and known vendor aliases, so `subq-savant-1.5`, `subquadratic/subq-savant-1.5`,
+  `opencode-go/subq-savant-1.5` and `openrouter/subquadratic/subq-savant-1.5` are one
+  effective model. Confirmed equality fails the gate with zero model calls. Unset means
+  "unverified", not a failure.
 
-Do not use `secrets: inherit`. Pass the two app secrets and the matching provider secret
+Do not use `secrets: inherit`. Pass the two app secrets and `PEER_REVIEW_API_KEY`
 explicitly. `GITHUB_TOKEN` is inherited automatically and is not declared as a passed secret;
 the reviewer uses the minted app installation token instead.
 
-### 2. Caller workflow
+### 2a. Legacy provider references (temporary)
+
+While consumers migrate to the generic three-value configuration, `PEER_REVIEW_MODEL` may
+still carry a legacy provider prefix: `opencode-go/...`, `openrouter/...` or `openai/...`.
+A legacy reference routes to that provider's built-in endpoint and uses that provider's
+secret (`OPENCODE_GO_API_KEY`, `OPENROUTER_API_KEY` or `OPENAI_API_KEY`) instead of
+`PEER_REVIEW_API_KEY`. A model reference with a legacy prefix must not also set
+`PEER_REVIEW_ENDPOINT`; configuring both fails legibly instead of guessing. Legacy support
+is removed in a separate PR once both consumers are migrated and evidenced on the canary.
+
+### 3. Caller workflow
 
 ```yaml
 name: Peer Review
@@ -77,13 +91,16 @@ jobs:
     name: peer-review
     uses: r0w4n/peer-review-action/.github/workflows/peer-review.yml@main
     with:
+      review_endpoint: ${{ vars.PEER_REVIEW_ENDPOINT }}
       review_model: ${{ vars.PEER_REVIEW_MODEL }}
       # Optional:
       # implementer_model: ${{ vars.PEER_IMPLEMENTER_MODEL }}
     secrets:
       PEER_REVIEW_APP_ID: ${{ secrets.PEER_REVIEW_APP_ID }}
       PEER_REVIEW_APP_PRIVATE_KEY: ${{ secrets.PEER_REVIEW_APP_PRIVATE_KEY }}
-      OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
+      PEER_REVIEW_API_KEY: ${{ secrets.PEER_REVIEW_API_KEY }}
+      # Legacy only (remove after migration):
+      # OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
 ```
 
 Notes:
@@ -134,7 +151,9 @@ context cannot be satisfied until a valid run emits it.
 The check output text is line-oriented metadata (`category`, `infrastructure`, `review_url`,
 `model`, `provider`, `attempts`, `retries`, `duration_ms`, `usage`, `estimated_cost_usd`,
 `implementer`, `auto_merge`, ...) so central can distinguish code findings from infrastructure
-failures such as a provider 429 and never spend implementation effort on them.
+failures such as a provider 429 and never spend implementation effort on them. `model` is the
+caller's variable verbatim; `provider` reports the endpoint host for generic configuration
+(for example `api.subq.ai`) or the legacy provider prefix on the temporary legacy path.
 
 ## Ruleset / CODEOWNERS configuration
 
@@ -218,9 +237,16 @@ failures such as a provider 429 and never spend implementation effort on them.
   408, 5xx, network/timeout), wall-clock limit 5 minutes across retries, max output 8,000
   tokens, explicit input limit 200,000 characters. Zero model tools. Oversized input fails
   closed; it is never silently truncated to a clean verdict. Usage, model verbatim, provider,
-  duration, retries and estimated cost (or "unknown" when no price table entry exists) are
-  recorded in the check output and review body. There is no daily per-PR review counter in
+  duration, retries and estimated cost are recorded in the check output and review body.
+  Cost is reported only when the model/endpoint pair has a price-table entry; an unknown
+  model or endpoint reports unknown cost, never a guess (the same model id can carry
+  different pricing on different endpoints). There is no daily per-PR review counter in
   v1; provider-side spend limits are the backstop.
+- The request body is minimal-compatible: `model`, `messages`, `max_tokens`, `stream`,
+  `stream_options`, `response_format` only. No `temperature` (some endpoints reject 0) and
+  no provider-specific headers or parameters on the generic path. If an endpoint rejects
+  an unsupported parameter, the rejection fails legibly as an infrastructure error and is
+  never retried with different semantics.
 - An empty or truncated provider response fails closed as an incomplete review. A rate-limited
   provider is bounded-retried and then reported as an infrastructure failure.
 
@@ -323,13 +349,18 @@ the gate and APPROVE is cosmetic/best-effort.
 ## Self-test
 
 `.github/workflows/self-test.yml` runs `node --test test/*.test.mjs` on every push and pull
-request. Unit tests cover configuration validation, provider retries and limits, prompt input
-limits, schema validation, fingerprints and thread matching, path policy and diff line parsing,
-inline review payload shape, fork fail-closed gate and policy, reviewer login matching,
-GitHub App credential preflight and workflow token plumbing (app credentials required,
-`github.token` never passed, `actions/create-github-app-token` used), app-bot thread ownership,
-required-check app source binding, auto-merge preconditions including protected-path
-arm refusal/disarm and the removal of the daily review budget.
+request. Unit tests cover configuration validation (generic endpoint/model/key, endpoint
+https/no-credentials/no-query rules, missing values, mixed legacy+generic configuration,
+temporary legacy provider prefixes, identity mapping across gateway-specific model strings),
+provider retries and limits, the minimal-compatible request body (no temperature, no
+provider-specific headers on the generic path), endpoint-aware cost reporting (unknown
+model/endpoint means unknown cost), prompt input limits, schema validation, fingerprints
+and thread matching, path policy and diff line parsing, inline review payload shape, fork
+fail-closed gate and policy, reviewer login matching, GitHub App credential preflight and
+workflow token plumbing (app credentials required, `github.token` never passed,
+`actions/create-github-app-token` used, generic key plumbed from the caller secret), app-bot
+thread ownership, required-check app source binding, auto-merge preconditions including
+protected-path arm refusal/disarm and the removal of the daily review budget.
 
 ## Local checks
 

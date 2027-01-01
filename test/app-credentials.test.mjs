@@ -157,6 +157,24 @@ test('reusable workflow requires app secrets, verifies them, mints an app token 
   assert.doesNotMatch(reviewStep, /github\.token/);
 });
 
+test('reusable workflow plumbs the generic endpoint, model and dedicated key, with legacy secrets still optional', () => {
+  const workflow = fs.readFileSync(path.join(root, '.github', 'workflows', 'peer-review.yml'), 'utf8');
+  assert.match(workflow, /review_endpoint:\s*\n\s*description:[^\n]+\n\s*required: false\s*\n\s*type: string/);
+  assert.match(workflow, /review_model:\s*\n\s*description:[^\n]+legacy[^\n]+\n\s*required: false\s*\n\s*type: string/);
+  assert.match(workflow, /PEER_REVIEW_API_KEY:\s*\n\s*description:[^\n]+\n\s*required: false/);
+  // The generic key is the only secret the reviewer reads on the generic path.
+  assert.match(workflow, /REVIEW_ENDPOINT:\s*\$\{\{\s*inputs\.review_endpoint\s*\}\}/);
+  assert.match(workflow, /REVIEW_MODEL:\s*\$\{\{\s*inputs\.review_model\s*\}\}/);
+  assert.match(workflow, /PEER_REVIEW_API_KEY:\s*\$\{\{\s*secrets\.PEER_REVIEW_API_KEY\s*\}\}/);
+  // Legacy secrets remain declared optional so existing consumers keep operating.
+  for (const legacy of ['OPENCODE_GO_API_KEY', 'OPENROUTER_API_KEY', 'OPENAI_API_KEY']) {
+    const declaration = workflow.slice(workflow.indexOf(`      ${legacy}:`));
+    assert.match(declaration, new RegExp(`${legacy}:\\s*\\n\\s*required: false`));
+    assert.match(workflow, new RegExp(`${legacy}:\\s*\\$\\{\\{\\s*secrets\\.${legacy}\\s*\\}\\}`));
+  }
+  assert.doesNotMatch(workflow, /secrets:\s*inherit/);
+});
+
 test('README consumer contract documents app setup, secrets and caller YAML', () => {
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
   assert.match(readme, /r0w4n-peer-review/);
@@ -166,4 +184,6 @@ test('README consumer contract documents app setup, secrets and caller YAML', ()
   assert.match(readme, /PEER_REVIEW_APP_ID:\s*\$\{\{\s*secrets\.PEER_REVIEW_APP_ID\s*\}\}/);
   assert.match(readme, /PEER_REVIEW_APP_PRIVATE_KEY:\s*\$\{\{\s*secrets\.PEER_REVIEW_APP_PRIVATE_KEY\s*\}\}/);
   assert.match(readme, /no fallback to\s+`?GITHUB_TOKEN`?/i);
+  assert.match(readme, /review_endpoint:\s*\$\{\{\s*vars\.PEER_REVIEW_ENDPOINT\s*\}\}/);
+  assert.match(readme, /PEER_REVIEW_API_KEY:\s*\$\{\{\s*secrets\.PEER_REVIEW_API_KEY\s*\}\}/);
 });

@@ -3,8 +3,13 @@ name: Peer Review
 on:
   workflow_call:
     inputs:
+      review_endpoint:
+        description: 'Required for generic configuration. HTTPS base URL of an OpenAI-compatible chat completions endpoint, e.g. https://api.subq.ai/v1. Pass vars.PEER_REVIEW_ENDPOINT explicitly. Legacy provider-prefixed models must not set this.'
+        required: false
+        type: string
+        default: ''
       review_model:
-        description: 'Required. Model reference like opencode-go/subq-savant-1.5. Pass vars.PEER_REVIEW_MODEL explicitly. There is no default.'
+        description: 'Required. Plain model id as the endpoint expects it (e.g. subq-savant-1.5), or temporarily a legacy provider-prefixed reference (opencode-go/subq-savant-1.5). There is no default.'
         required: false
         type: string
         default: ''
@@ -20,6 +25,9 @@ on:
       PEER_REVIEW_APP_PRIVATE_KEY:
         description: 'Required. PEM private key for the r0w4n-peer-review reviewer app. There is no default or fallback.'
         required: true
+      PEER_REVIEW_API_KEY:
+        description: 'Required for generic configuration. Dedicated peer-review key for the endpoint; never reuse another integration key. Legacy provider secrets below remain temporarily supported.'
+        required: false
       OPENCODE_GO_API_KEY:
         required: false
       OPENROUTER_API_KEY:
@@ -45,8 +53,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
+      REVIEW_ENDPOINT: ${{ inputs.review_endpoint }}
       REVIEW_MODEL: ${{ inputs.review_model }}
       IMPLEMENTER_MODEL: ${{ inputs.implementer_model }}
+      PEER_REVIEW_API_KEY: ${{ secrets.PEER_REVIEW_API_KEY }}
       OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_GO_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
